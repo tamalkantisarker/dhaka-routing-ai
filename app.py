@@ -35,7 +35,7 @@ import simulation
 
 # Live hot-reload guard: if Streamlit kept older module versions in sys.modules
 # from an earlier session, reload all project modules in dependency order.
-if getattr(viz, "_SCHEMA_VER", 0) != 4 or not hasattr(config, "describe_bbox"):
+if getattr(viz, "_SCHEMA_VER", 0) != 5 or not hasattr(viz, "build_base_map"):
     for _mod in (config, models, routing, csp_core, ac3, solvers, demo_scenarios, viz, simulation):
         importlib.reload(_mod)
 
@@ -47,7 +47,7 @@ from demo_scenarios import (
     generate_random_scenario,
     load_demo_scenario,
 )
-from graph_data import NodeIndex, RoadGraph, load_graph, subgraph_bbox
+from graph_data import NodeIndex, RoadGraph, load_graph, place_index, subgraph_bbox
 from models import Emergency, SolverResult, SolverStatus, Station
 from routing import build_routing_table, find_nearest_edge, paired_edge_ids
 from simulation import build_dispatch_animation_html
@@ -129,17 +129,17 @@ def get_base_full_graph() -> RoadGraph:
 def get_graph_for_bbox(
     bbox: tuple[float, float, float, float],
     is_full: bool = False,
-) -> tuple[RoadGraph, NodeIndex]:
+) -> tuple[RoadGraph, NodeIndex, Dict[str, int]]:
     full_g = get_base_full_graph()
     if is_full:
-        return full_g, NodeIndex(full_g)
+        return full_g, NodeIndex(full_g), place_index(full_g)
     sg = subgraph_bbox(full_g, bbox, verbose=False)
-    return sg, NodeIndex(sg)
+    return sg, NodeIndex(sg), place_index(sg)
 
 
 st.session_state.setdefault("map_scope", SCOPE_EXPANDED)
 st.session_state.setdefault("active_bbox", config.DEMO_REGION_BBOX)
-graph, node_index = get_graph_for_bbox(
+graph, node_index, named_places = get_graph_for_bbox(
     st.session_state.active_bbox,
     is_full=(st.session_state.map_scope == SCOPE_FULL),
 )
@@ -167,13 +167,14 @@ def init_state() -> None:
     ss = st.session_state
 
     # Migrate stale session if upgrading from an earlier schema version
-    if ss.get("app_schema_ver") != 4:
-        ss.app_schema_ver = 4
-        ss.map_scope = SCOPE_EXPANDED
-        ss.active_bbox = config.DEMO_REGION_BBOX
-        g_init, idx_init = get_graph_for_bbox(config.DEMO_REGION_BBOX, is_full=False)
-        ss.stations = create_default_stations(g_init, idx_init)
-        ss.next_st_num = len(ss.stations) + 1
+    if ss.get("app_schema_ver") != 5:
+        ss.app_schema_ver = 5
+        ss.setdefault("map_scope", SCOPE_EXPANDED)
+        ss.setdefault("active_bbox", config.DEMO_REGION_BBOX)
+        g_init, idx_init, _ = get_graph_for_bbox(ss.active_bbox, is_full=(ss.map_scope == SCOPE_FULL))
+        if "stations" not in ss or len(ss.stations) < 10:
+            ss.stations = create_default_stations(g_init, idx_init)
+            ss.next_st_num = len(ss.stations) + 1
         ss.routing_table = None
         ss.csp_problem = None
         ss.prep_result = None
@@ -212,7 +213,7 @@ def init_state() -> None:
 
 init_state()
 # Re-fetch graph after possible migration so `graph` always matches `ss.active_bbox`
-graph, node_index = get_graph_for_bbox(
+graph, node_index, named_places = get_graph_for_bbox(
     st.session_state.active_bbox,
     is_full=(st.session_state.map_scope == SCOPE_FULL),
 )
@@ -323,7 +324,7 @@ if chosen_scope != st.session_state.map_scope and chosen_scope != SCOPE_CUSTOM:
     new_bbox = PRESET_BBOXES[chosen_scope]
     st.session_state.map_scope = chosen_scope
     st.session_state.active_bbox = new_bbox
-    new_g, new_idx = get_graph_for_bbox(new_bbox, is_full=(chosen_scope == SCOPE_FULL))
+    new_g, new_idx, _ = get_graph_for_bbox(new_bbox, is_full=(chosen_scope == SCOPE_FULL))
     st.session_state.stations = create_default_stations(new_g, new_idx)
     st.session_state.emergencies = []
     st.session_state.blocked_edges = set()
@@ -348,7 +349,7 @@ if chosen_scope == SCOPE_CUSTOM:
             else:
                 cb = (round(s_lat, 4), round(w_lon, 4), round(n_lat, 4), round(e_lon, 4))
                 st.session_state.active_bbox = cb
-                new_g, new_idx = get_graph_for_bbox(cb, is_full=False)
+                new_g, new_idx, _ = get_graph_for_bbox(cb, is_full=False)
                 st.session_state.stations = create_default_stations(new_g, new_idx)
                 st.session_state.emergencies = []
                 st.session_state.blocked_edges = set()
@@ -496,11 +497,56 @@ st.markdown(
 if st.session_state.flash_msg:
     st.info(st.session_state.flash_msg)
 
+def _place_emergency_at_node(nn: int, etype: str) -> None:
+    cfg = config.EMERGENCY_TYPE_CONFIG[etype]
+    eid = f"E{st.session_state.next_emg_num}"
+    st.session_state.next_emg_num += 1
+    road = graph.node_label(nn).rsplit(" [", 1)[0]
+    new_emg = Emergency(
+        emergency_id=eid,
+        name=f"{etype} @ {road[:22]}",
+        node_id=nn,
+        emergency_type=etype,
+        requirements=dict(cfg["default_requirements"]),
+        max_time_min=float(cfg["default_max_time_min"]),
+        max_budget=float(cfg["default_max_budget"]),
+    )
+    st.session_state.emergencies.append(new_emg)
+    st.session_state.selected_emergency_id = eid
+    st.session_state.selected_station_id = None
+    invalidate_results(f"✅ Placed {cfg['icon']} {etype} ({eid}) at {road} (node {nn}).")
+
+
+def _place_station_at_node(nn: int, stype: str) -> None:
+    scfg = config.STATION_TYPE_CONFIG[stype]
+    prefix = {"Hospital": "H", "Police Station": "P", "Fire Service Center": "FS"}[stype]
+    sid = f"{prefix}{st.session_state.next_st_num}"
+    st.session_state.next_st_num += 1
+    road = graph.node_label(nn).rsplit(" [", 1)[0]
+    new_st = Station(
+        station_id=sid,
+        name=f"{stype} ({road[:18]})",
+        node_id=nn,
+        station_type=stype,
+        capacities=dict(scfg["default_capacities"]),
+        base_cost=dict(scfg["default_base_cost"]),
+        cost_per_km=dict(scfg["default_cost_per_km"]),
+    )
+    st.session_state.stations.append(new_st)
+    st.session_state.selected_station_id = sid
+    st.session_state.selected_emergency_id = None
+    invalidate_results(f"✅ Placed {scfg['icon']} {stype} ({sid}) at {road} (node {nn}).")
+
+
 # Separate interaction modes to prevent accidental clicks
-mode_col, sub_col = st.columns([3, 2])
+st.session_state.setdefault("cursor_mode_key", "🚨 Place Emergency")
+st.session_state.setdefault("emg_type_key", "Fire")
+st.session_state.setdefault("st_type_key", "Hospital")
+
+mode_col, sub_col = st.columns([2.6, 2.4])
 with mode_col:
     cursor_mode = st.radio(
-        "Map Cursor Mode",
+        "Map Cursor Mode (Click directly on the map below)",
         [
             "🚨 Place Emergency",
             "🏥 Place Station",
@@ -508,28 +554,61 @@ with mode_col:
             "🔍 Inspect / Select Entity",
         ],
         horizontal=True,
+        key="cursor_mode_key",
     )
 with sub_col:
     if cursor_mode == "🚨 Place Emergency":
-        emg_type_to_place = st.selectbox(
-            "Emergency Type to Place (click map)",
+        p1, p2, p3 = st.columns([1.3, 1.5, 0.7])
+        emg_type_to_place = p1.selectbox(
+            "Emergency Type",
             list(config.EMERGENCY_TYPE_CONFIG.keys()),
             format_func=lambda k: f"{config.EMERGENCY_TYPE_CONFIG[k]['icon']} {k}",
+            key="emg_type_key",
         )
-        st_type_to_place = "Hospital"
+        place_opts = list(named_places.keys())
+        picked_place = p2.selectbox(
+            "Or pick road/place",
+            place_opts,
+            index=None,
+            placeholder="Click map or search road…",
+            key="quick_emg_place",
+        )
+        p3.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if p3.button("➕ Add", use_container_width=True, disabled=(picked_place is None)):
+            if picked_place in named_places:
+                _place_emergency_at_node(named_places[picked_place], emg_type_to_place)
+                st.rerun()
+        st_type_to_place = st.session_state.get("st_type_key", "Hospital")
     elif cursor_mode == "🏥 Place Station":
-        st_type_to_place = st.selectbox(
-            "Station Type to Place (click map)",
+        p1, p2, p3 = st.columns([1.3, 1.5, 0.7])
+        st_type_to_place = p1.selectbox(
+            "Station Type",
             list(config.STATION_TYPE_CONFIG.keys()),
             format_func=lambda k: f"{config.STATION_TYPE_CONFIG[k]['icon']} {k}",
+            key="st_type_key",
         )
-        emg_type_to_place = "Fire"
+        place_opts = list(named_places.keys())
+        picked_st_place = p2.selectbox(
+            "Or pick road/place",
+            place_opts,
+            index=None,
+            placeholder="Click map or search road…",
+            key="quick_st_place",
+        )
+        p3.markdown("<div style='height:28px'></div>", unsafe_allow_html=True)
+        if p3.button("➕ Add", key="btn_add_st_place", use_container_width=True, disabled=(picked_st_place is None)):
+            if picked_st_place in named_places:
+                _place_station_at_node(named_places[picked_st_place], st_type_to_place)
+                st.rerun()
+        emg_type_to_place = st.session_state.get("emg_type_key", "Fire")
     elif cursor_mode == "🚫 Block / Unblock Road":
-        st.caption("Click directly on any road segment to toggle Blocked (red dashed) / Open.")
-        emg_type_to_place, st_type_to_place = "Fire", "Hospital"
+        st.caption("Click directly on any road segment on the map to toggle Blocked (red dashed) / Open.")
+        emg_type_to_place = st.session_state.get("emg_type_key", "Fire")
+        st_type_to_place = st.session_state.get("st_type_key", "Hospital")
     else:
         st.caption("Click near any emergency or station marker on the map to select and edit it.")
-        emg_type_to_place, st_type_to_place = "Fire", "Hospital"
+        emg_type_to_place = st.session_state.get("emg_type_key", "Fire")
+        st_type_to_place = st.session_state.get("st_type_key", "Hospital")
 
 if st.session_state.relocating_target is not None:
     kind, tid = st.session_state.relocating_target
@@ -592,13 +671,127 @@ active_rem_caps = (
     else None
 )
 
+@st.cache_resource(show_spinner=False)
+def get_cached_base_map(
+    bbox: tuple[float, float, float, float],
+    is_full: bool,
+    show_coverage_box: bool,
+    offline: bool,
+    show_roads: bool,
+    show_nodes: bool,
+):
+    g_cached, _, _ = get_graph_for_bbox(bbox, is_full=is_full)
+    return viz.build_base_map(
+        graph=g_cached,
+        active_bbox=bbox,
+        show_coverage_box=show_coverage_box,
+        offline=offline,
+        show_road_network=show_roads,
+        show_graph_nodes=show_nodes,
+    )
+
+
+def handle_map_click_cb() -> None:
+    """
+    Process map clicks BEFORE Streamlit reruns the script, so the new marker or
+    blocked road renders immediately in the same pass with zero iframe reload!
+    """
+    out = st.session_state.get("main_csp_map") or {}
+    click = out.get("last_clicked")
+    if not click:
+        return
+    lat, lon = float(click["lat"]), float(click["lng"])
+    ckey = (round(lat, 7), round(lon, 7))
+    if ckey == st.session_state.get("last_click"):
+        return
+    st.session_state.last_click = ckey
+
+    mode = st.session_state.get("cursor_mode_key", "🚨 Place Emergency")
+    etype = st.session_state.get("emg_type_key", "Fire")
+    stype = st.session_state.get("st_type_key", "Hospital")
+
+    if st.session_state.relocating_target is not None:
+        kind, tid = st.session_state.relocating_target
+        nn, d_km = node_index.nearest(lat, lon)
+        if nn is not None and d_km <= 3.0:
+            if kind == "emergency":
+                for em in st.session_state.emergencies:
+                    if em.emergency_id == tid:
+                        em.node_id = nn
+                        break
+            else:
+                for st_obj in st.session_state.stations:
+                    if st_obj.station_id == tid:
+                        st_obj.node_id = nn
+                        break
+            st.session_state.relocating_target = None
+            invalidate_results(f"📍 Relocated {kind} {tid} to node {nn}.")
+        else:
+            st.session_state.flash_msg = "⚠️ Clicked outside the active Dhaka road box. Click inside the blue boundary box."
+        return
+
+    if mode == "🚨 Place Emergency":
+        nn, d_km = node_index.nearest(lat, lon)
+        if nn is not None and d_km <= 3.0:
+            _place_emergency_at_node(nn, etype)
+        else:
+            st.session_state.flash_msg = "⚠️ Clicked too far outside the active Dhaka box. Click inside the blue boundary box."
+    elif mode == "🏥 Place Station":
+        nn, d_km = node_index.nearest(lat, lon)
+        if nn is not None and d_km <= 3.0:
+            _place_station_at_node(nn, stype)
+        else:
+            st.session_state.flash_msg = "⚠️ Clicked too far outside the active Dhaka box. Click inside the blue boundary box."
+    elif mode == "🚫 Block / Unblock Road":
+        edge, _ = find_nearest_edge(graph, lat, lon, max_dist_km=0.35)
+        if edge is not None:
+            eids = paired_edge_ids(graph, edge.eid)
+            if any(x in st.session_state.blocked_edges for x in eids):
+                for x in eids:
+                    st.session_state.blocked_edges.discard(x)
+                invalidate_results(f"🔓 Unblocked road: {edge.name}.")
+            else:
+                for x in eids:
+                    st.session_state.blocked_edges.add(x)
+                invalidate_results(f"🚫 Blocked road: {edge.name} ({len(eids)} directed edges).")
+        else:
+            st.session_state.flash_msg = "⚠️ Click closer to a road line to block/unblock it."
+    else:
+        from graph_data import haversine_km
+        best_kind, best_id, best_d = None, None, 0.50
+        for em in st.session_state.emergencies:
+            d = haversine_km(graph.coord(em.node_id), (lat, lon))
+            if d < best_d:
+                best_kind, best_id, best_d = "emergency", em.emergency_id, d
+        for st_obj in st.session_state.stations:
+            d = haversine_km(graph.coord(st_obj.node_id), (lat, lon))
+            if d < best_d:
+                best_kind, best_id, best_d = "station", st_obj.station_id, d
+        if best_kind == "emergency":
+            st.session_state.selected_emergency_id = best_id
+            st.session_state.selected_station_id = None
+            st.session_state.flash_msg = f"Selected emergency {best_id} for editing."
+        elif best_kind == "station":
+            st.session_state.selected_station_id = best_id
+            st.session_state.selected_emergency_id = None
+            st.session_state.flash_msg = f"Selected station {best_id} for editing."
+
+
 map_col, editor_col = st.columns([3.2, 1.3], gap="medium")
 
 with map_col:
     view_tab_map, view_tab_sim = st.tabs(["🗺️ Interactive Map (Manual Edit & Routes)", "▶️ Simultaneous Dispatch Simulation"])
 
     with view_tab_map:
-        fmap = viz.build_interactive_map(
+        base_fmap = get_cached_base_map(
+            bbox=st.session_state.active_bbox,
+            is_full=(st.session_state.map_scope == SCOPE_FULL),
+            show_coverage_box=st.session_state.show_coverage_box,
+            offline=st.session_state.offline_map,
+            show_roads=st.session_state.show_roads,
+            show_nodes=st.session_state.show_nodes,
+        )
+        dyn_fg = viz.build_dynamic_overlay(
             graph=graph,
             stations=st.session_state.stations,
             emergencies=st.session_state.emergencies,
@@ -607,121 +800,17 @@ with map_col:
             remaining_capacities=active_rem_caps,
             selected_emergency_id=st.session_state.selected_emergency_id,
             selected_station_id=st.session_state.selected_station_id,
-            active_bbox=st.session_state.active_bbox,
-            show_coverage_box=st.session_state.show_coverage_box,
-            offline=st.session_state.offline_map,
-            show_road_network=st.session_state.show_roads,
-            show_graph_nodes=st.session_state.show_nodes,
             show_station_names=st.session_state.show_station_names,
         )
-        map_out = st_folium(fmap, width=None, height=540, key="main_csp_map", returned_objects=["last_clicked"])
-
-        # Handle map cursor click
-        click = (map_out or {}).get("last_clicked")
-        if click:
-            ckey = (round(click["lat"], 6), round(click["lng"], 6))
-            if ckey != st.session_state.last_click:
-                st.session_state.last_click = ckey
-                lat, lon = click["lat"], click["lng"]
-
-                # Relocate takes precedence if active
-                if st.session_state.relocating_target is not None:
-                    kind, tid = st.session_state.relocating_target
-                    nn, d_km = node_index.nearest(lat, lon)
-                    if nn is not None and d_km <= 0.5:
-                        if kind == "emergency":
-                            for em in st.session_state.emergencies:
-                                if em.emergency_id == tid:
-                                    em.node_id = nn
-                                    break
-                        else:
-                            for st_obj in st.session_state.stations:
-                                if st_obj.station_id == tid:
-                                    st_obj.node_id = nn
-                                    break
-                        st.session_state.relocating_target = None
-                        invalidate_results(f"Relocated {kind} {tid} to node {nn}.")
-                        st.rerun()
-
-                elif cursor_mode == "🚨 Place Emergency":
-                    nn, d_km = node_index.nearest(lat, lon)
-                    if nn is not None and d_km <= 0.5:
-                        cfg = config.EMERGENCY_TYPE_CONFIG[emg_type_to_place]
-                        eid = f"E{st.session_state.next_emg_num}"
-                        st.session_state.next_emg_num += 1
-                        road = graph.node_label(nn).rsplit(" [", 1)[0]
-                        new_emg = Emergency(
-                            emergency_id=eid,
-                            name=f"{emg_type_to_place} @ {road[:20]}",
-                            node_id=nn,
-                            emergency_type=emg_type_to_place,
-                            requirements=dict(cfg["default_requirements"]),
-                            max_time_min=float(cfg["default_max_time_min"]),
-                            max_budget=float(cfg["default_max_budget"]),
-                        )
-                        st.session_state.emergencies.append(new_emg)
-                        st.session_state.selected_emergency_id = eid
-                        st.session_state.selected_station_id = None
-                        invalidate_results(f"Placed {emg_type_to_place} ({eid}) at {road}.")
-                        st.rerun()
-
-                elif cursor_mode == "🏥 Place Station":
-                    nn, d_km = node_index.nearest(lat, lon)
-                    if nn is not None and d_km <= 0.5:
-                        scfg = config.STATION_TYPE_CONFIG[st_type_to_place]
-                        prefix = {"Hospital": "H", "Police Station": "P", "Fire Service Center": "FS"}[st_type_to_place]
-                        sid = f"{prefix}{st.session_state.next_st_num}"
-                        st.session_state.next_st_num += 1
-                        road = graph.node_label(nn).rsplit(" [", 1)[0]
-                        new_st = Station(
-                            station_id=sid,
-                            name=f"{st_type_to_place} ({road[:16]})",
-                            node_id=nn,
-                            station_type=st_type_to_place,
-                            capacities=dict(scfg["default_capacities"]),
-                            base_cost=dict(scfg["default_base_cost"]),
-                            cost_per_km=dict(scfg["default_cost_per_km"]),
-                        )
-                        st.session_state.stations.append(new_st)
-                        st.session_state.selected_station_id = sid
-                        st.session_state.selected_emergency_id = None
-                        invalidate_results(f"Placed {st_type_to_place} ({sid}) at {road}.")
-                        st.rerun()
-
-                elif cursor_mode == "🚫 Block / Unblock Road":
-                    edge, d_km = find_nearest_edge(graph, lat, lon, max_dist_km=0.2)
-                    if edge is not None:
-                        eids = paired_edge_ids(graph, edge.eid)
-                        if any(x in st.session_state.blocked_edges for x in eids):
-                            for x in eids:
-                                st.session_state.blocked_edges.discard(x)
-                            invalidate_results(f"Unblocked road: {edge.name}.")
-                        else:
-                            for x in eids:
-                                st.session_state.blocked_edges.add(x)
-                            invalidate_results(f"Blocked road: {edge.name} ({len(eids)} directed edges).")
-                        st.rerun()
-
-                else:
-                    # Inspect / Select nearest emergency or station within 300m
-                    from graph_data import haversine_km
-                    best_kind, best_id, best_d = None, None, 0.35
-                    for em in st.session_state.emergencies:
-                        d = haversine_km(graph.coord(em.node_id), (lat, lon))
-                        if d < best_d:
-                            best_kind, best_id, best_d = "emergency", em.emergency_id, d
-                    for st_obj in st.session_state.stations:
-                        d = haversine_km(graph.coord(st_obj.node_id), (lat, lon))
-                        if d < best_d:
-                            best_kind, best_id, best_d = "station", st_obj.station_id, d
-                    if best_kind == "emergency":
-                        st.session_state.selected_emergency_id = best_id
-                        st.session_state.selected_station_id = None
-                        st.rerun()
-                    elif best_kind == "station":
-                        st.session_state.selected_station_id = best_id
-                        st.session_state.selected_emergency_id = None
-                        st.rerun()
+        st_folium(
+            base_fmap,
+            height=540,
+            use_container_width=True,
+            key="main_csp_map",
+            feature_group_to_add=dyn_fg,
+            returned_objects=["last_clicked"],
+            on_change=handle_map_click_cb,
+        )
 
     with view_tab_sim:
         if active_allocs:
