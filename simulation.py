@@ -1,362 +1,328 @@
 """
-simulation.py — replay finished searches on the real map, all algorithms at once.
+simulation.py — Self-contained simultaneous emergency dispatch animation player.
 
-The HTML page built here is self-contained.  It replays the expansion events
-that were RECORDED while each search ran, so playing, pausing or scrubbing never
-re-runs a search and cannot affect any measured search time.
-
-What it shows
--------------
-* Every algorithm that was run, each in its own colour, exploring the road
-  network step by step.  The most recently expanded node of each is drawn
-  larger, so you can see where the search is heading.
-* "Race" sync: every algorithm advances the same number of expansions per step,
-  so cheap searches (GBFS, A*) visibly finish before expensive ones (UCS, IDS).
-  "Normalized" sync: every algorithm finishes at the same moment, which makes
-  the *shape* of each search easier to compare.
-* A finished algorithm draws its final route; one that hit a resource limit or
-  found no path says so instead.  Nothing is shown as a success unless it was.
-* A checkbox and an "only" button per algorithm, to watch one on its own.
-* The view opens on the trip; "Zoom to everything explored" shows wanderers such
-  as DFS.
-
-Notes
------
-Each algorithm's explored nodes are the nodes in the order first expanded, thinned
-evenly if there are very many; the step counts shown are the true expansion
-counts.  IDS re-expands nodes in every iteration; repeats add no new dot but do
-count as steps.  Frontier nodes are not drawn.  Map tiles and the Leaflet script
-come from the internet; the plain-chart replay in the dashboard works offline.
+Animates all allocated emergency vehicles moving from their assigned base
+stations toward their destination emergencies simultaneously along the exact
+Dijkstra shortest paths. Completely decoupled from solver runtime measurements.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Dict, List, Optional
+from typing import List, Optional, Set
 
-import folium
-
-import visualizer as viz
+import config
 from graph_data import RoadGraph
-from search_algorithms import SearchResult
-
-ALGO_ORDER = ["BFS", "DFS", "IDS", "UCS", "GBFS", "A*"]
-MAP_HEIGHT_PX = 560            # default total height of the map area in the app
-CONTROLS_PX = 90               # play bar + scrub + ranking line, below the map
+from models import AllocationRow, Emergency, Station
 
 
-def _prep_algo(graph: RoadGraph, name: str, r: SearchResult, cap: int) -> dict:
-    """Explored points [lat, lon, step] in first-expanded order, plus the route."""
-    seen = set()
-    pts: List[list] = []
-    step = 0
-    for ev, n in r.trace:
-        if ev != "expand":
-            continue
-        step += 1
-        if n in seen:
-            continue
-        seen.add(n)
-        la, lo = graph.coord(n)
-        pts.append([round(la, 5), round(lo, 5), step])
-    if len(pts) > cap:
-        stride = len(pts) / cap
-        pts = [pts[int(i * stride)] for i in range(cap)]
-    route: List[list] = []
-    for e in r.edge_path:
-        route.extend([round(la, 5), round(lo, 5)] for la, lo in e.geometry)
-    return {
-        "name": name,
-        "color": viz.ROUTE_COLORS.get(name, "#333333"),
-        "status": r.status.value,
-        "found": bool(r.found),
-        "total": int(r.nodes_expanded),
-        "dist": round(r.distance_km, 3) if r.found else None,
-        "cost": round(r.weighted_cost, 3) if r.found else None,
-        "capped": bool(r.extra.get("trace_truncated")),
-        "pts": pts,
-        "route": route,
-    }
-
-
-def _add_context_roads(m: folium.Map, graph: RoadGraph, box) -> None:
-    """Faint grey roads (all road classes) inside ``box``, as one light layer."""
-    min_lat, min_lon, max_lat, max_lon = box
-    lines = []
-    for e in graph.edges.values():
-        la, lo = graph.coord(e.u)
-        if min_lat <= la <= max_lat and min_lon <= lo <= max_lon:
-            lines.append([[round(a, 5), round(b, 5)] for a, b in e.geometry])
-            if len(lines) >= 16000:
-                break
-    if lines:
-        folium.PolyLine(lines, color="#8a8f98", weight=1, opacity=0.55,
-                        interactive=False).add_to(m)
-
-
-def build_html(graph: RoadGraph, results: Dict[str, SearchResult], start: int,
-               goal: int, offline: bool = False, cap: int = 2500,
-               map_height: int = MAP_HEIGHT_PX) -> Optional[str]:
-    """Return the simulation page as HTML, or None if there is nothing to replay."""
-    algos = [_prep_algo(graph, n, results[n], cap) for n in ALGO_ORDER
-             if n in results and results[n].trace]
-    if not algos:
+def build_dispatch_animation_html(
+    graph: RoadGraph,
+    stations: List[Station],
+    emergencies: List[Emergency],
+    blocked_edges: Set[int],
+    allocations: List[AllocationRow],
+    active_bbox: Optional[tuple] = None,
+    map_height: int = 520,
+) -> Optional[str]:
+    """Return a self-contained Leaflet HTML animation page, or None if no routes."""
+    if not allocations:
         return None
 
-    lats = [p[0] for a in algos for p in a["pts"]] + [graph.coord(start)[0], graph.coord(goal)[0]]
-    lons = [p[1] for a in algos for p in a["pts"]] + [graph.coord(start)[1], graph.coord(goal)[1]]
-    pad = 0.004
-    box = (min(lats) - pad, min(lons) - pad, max(lats) + pad, max(lons) + pad)
+    # Build route payloads with cumulative distance fractions for realistic speed pacing
+    vehicles = []
+    all_lats: List[float] = []
+    all_lons: List[float] = []
 
-    # The trip itself, with generous margins.
-    # Frame it with the shortest route found: a wandering route (DFS can return
-    # hundreds of km) must not zoom the view out.
-    found = [a for a in algos if a["found"] and a["route"]]
-    best = min(found, key=lambda a: a["dist"]) if found else None
-    trip_pts = [graph.coord(start), graph.coord(goal)] + (
-        [(pt[0], pt[1]) for pt in best["route"]] if best else
-        [(pt[0], pt[1]) for a in algos for pt in a["pts"][:300]])
-    t_lat = [p[0] for p in trip_pts]
-    t_lon = [p[1] for p in trip_pts]
-    margin_lat = max(0.5 * (max(t_lat) - min(t_lat)), 0.004)
-    margin_lon = max(0.5 * (max(t_lon) - min(t_lon)), 0.004)
-    trip_box = (min(t_lat) - margin_lat, min(t_lon) - margin_lon,
-                max(t_lat) + margin_lat, max(t_lon) + margin_lon)
+    for row in allocations:
+        coords: List[List[float]] = []
+        for eid in row.edge_ids:
+            e = graph.edges.get(eid)
+            if e is None:
+                continue
+            pts = [[round(la, 5), round(lo, 5)] for la, lo in e.geometry]
+            if not coords:
+                coords.extend(pts)
+            else:
+                coords.extend(pts[1:])
+        if not coords:
+            st = next((s for s in stations if s.station_id == row.station_id), None)
+            if st and st.node_id in graph.nodes:
+                la, lo = graph.coord(st.node_id)
+                coords = [[round(la, 5), round(lo, 5)], [round(la, 5), round(lo, 5)]]
+        for la, lo in coords:
+            all_lats.append(la)
+            all_lons.append(lo)
 
-    # The map shrinks by the controls' height so the whole page matches the
-    # map size the user chose in the sidebar.
-    sim_map_px = max(300, map_height - CONTROLS_PX)
-    m = viz.base_map(graph, offline=offline, zoom=14, height=f"{sim_map_px}px",
-                     focus=[start, goal])
-    _add_context_roads(m, graph, trip_box)
-    html = m.get_root().render()
+        vehicles.append({
+            "id": row.var_id,
+            "resource": row.resource_type,
+            "icon": config.RESOURCE_ICONS.get(row.resource_type, "🚗"),
+            "color": config.RESOURCE_COLORS.get(row.resource_type, "#333333"),
+            "from": f"{row.station_name} ({row.station_id})",
+            "to": f"{row.emergency_name} ({row.emergency_id})",
+            "time_min": round(row.travel_time_min, 2),
+            "dist_km": round(row.distance_km, 2),
+            "cost": round(row.dispatch_cost, 0),
+            "coords": coords,
+        })
 
-    data = {
-        "algos": algos,
-        "start": list(graph.coord(start)),
-        "goal": list(graph.coord(goal)),
-        "bounds": [[box[0], box[1]], [box[2], box[3]]],
-        "trip_bounds": [[trip_box[0], trip_box[1]], [trip_box[2], trip_box[3]]],
+    station_pts = []
+    for s in stations:
+        if s.node_id in graph.nodes:
+            la, lo = graph.coord(s.node_id)
+            all_lats.append(la)
+            all_lons.append(lo)
+            scfg = config.STATION_TYPE_CONFIG.get(s.station_type, {})
+            station_pts.append({
+                "id": s.station_id,
+                "name": s.name,
+                "icon": scfg.get("icon", "🏢"),
+                "color": scfg.get("color", "#334155"),
+                "lat": round(la, 5),
+                "lon": round(lo, 5),
+            })
+
+    emg_pts = []
+    for em in emergencies:
+        if em.node_id in graph.nodes:
+            la, lo = graph.coord(em.node_id)
+            all_lats.append(la)
+            all_lons.append(lo)
+            ecfg = config.EMERGENCY_TYPE_CONFIG.get(em.emergency_type, {})
+            emg_pts.append({
+                "id": em.emergency_id,
+                "name": em.name,
+                "icon": ecfg.get("icon", "⚠️"),
+                "color": ecfg.get("color", "#dc2626"),
+                "lat": round(la, 5),
+                "lon": round(lo, 5),
+            })
+
+    blocked_lines = []
+    seen = set()
+    for eid in blocked_edges:
+        e = graph.edges.get(eid)
+        if e is None:
+            continue
+        pair = (min(e.u, e.v), max(e.u, e.v), e.way_id)
+        if pair in seen:
+            continue
+        seen.add(pair)
+        blocked_lines.append([[round(la, 5), round(lo, 5)] for la, lo in e.geometry])
+
+    center_lat = sum(all_lats) / len(all_lats) if all_lats else 23.738
+    center_lon = sum(all_lons) / len(all_lons) if all_lons else 90.405
+    max_time = max((v["time_min"] for v in vehicles), default=1.0)
+    max_time = max(max_time, 0.5)
+
+    payload = {
+        "center": [round(center_lat, 5), round(center_lon, 5)],
+        "bbox": list(active_bbox) if active_bbox else None,
+        "max_time": max_time,
+        "vehicles": vehicles,
+        "stations": station_pts,
+        "emergencies": emg_pts,
+        "blocked": blocked_lines,
     }
-    page = _CONTROLS_HTML + "<script>\n" + _SCRIPT.replace(
-        "/*__DATA__*/null", json.dumps(data, separators=(",", ":"))) + "\n</script>\n"
-    # Folium creates the map in a script placed AFTER </body>, so our code must go
-    # at the very end of the page, after the map exists.
-    head, tail_marker, tail = html.rpartition("</html>")
-    return head + page + tail_marker + tail
+    data_json = json.dumps(payload)
 
-
-def page_height(n_algos: int, map_height: int = MAP_HEIGHT_PX) -> int:
-    """Iframe height: map + controls + algorithm chips (two per line)."""
-    return max(300, map_height - CONTROLS_PX) + CONTROLS_PX + 30 * ((n_algos + 1) // 2) + 24
-
-
-_CONTROLS_HTML = """
+    return f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
-  body { margin: 0; }
-  #sim-ui { font-family: Arial, sans-serif; font-size: 12.5px; color: #222; background: #fff;
-            padding: 6px 4px 2px 4px; }
-  #sim-ui button { font-size: 12.5px; padding: 3px 9px; cursor: pointer;
-                   border: 1px solid #bbb; border-radius: 4px; background: #f6f6f6; color: #222; }
-  #sim-ui button:hover { background: #ececec; }
-  #sim-ui .ctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-bottom: 2px; }
-  #sim-ui select, #sim-ui input[type=range] { vertical-align: middle; }
-  #s-scrub { width: 100%; margin: 2px 0 2px 0; }
-  #s-algos { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 2px 14px; }
-  .algo-row { display: flex; align-items: center; gap: 6px; padding: 1px 0; white-space: nowrap;
-              overflow: hidden; text-overflow: ellipsis; }
-  .algo-row .sw { display: inline-block; width: 14px; height: 14px; border-radius: 50%; flex: none; }
-  .algo-row .nm { width: 48px; font-weight: bold; flex: none; }
-  .algo-row .only { padding: 1px 7px; font-size: 11px; flex: none; }
-  .algo-row .st { color: #444; }
-  .algo-row.done .st { color: #1b5e20; }
-  .algo-row.fail .st { color: #b71c1c; }
-  .pin { width: 26px; height: 26px; border-radius: 50%; color: #fff; font: bold 14px/26px Arial;
-         text-align: center; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
-  #s-rank { color: #444; margin: 0 0 3px 0; }
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #fff; }}
+  #map {{ width: 100%; height: {map_height}px; border-radius: 8px; border: 1px solid #e2e8f0; }}
+  .bar {{
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 8px 12px; background: #f8fafc; border: 1px solid #e2e8f0;
+    border-radius: 8px; margin-bottom: 8px; font-size: 13px;
+  }}
+  button {{
+    border: 1px solid #cbd5e1; background: #ffffff; color: #0f172a;
+    border-radius: 6px; padding: 5px 12px; cursor: pointer; font-weight: 600;
+  }}
+  button.primary {{ background: #2563eb; color: #fff; border-color: #2563eb; }}
+  button:hover {{ opacity: 0.9; }}
+  input[type=range] {{ flex: 1; min-width: 120px; }}
+  .badge {{ font-weight: 700; color: #0f172a; background: #e2e8f0; padding: 3px 8px; border-radius: 6px; }}
 </style>
-<div id="sim-ui">
-  <div class="ctl">
-    <button id="s-play">&#9654; Play</button>
-    <button id="s-restart">&#10226; Restart</button>
-    <label>Speed <input id="s-speed" type="range" min="1" max="40" value="10"></label>
-    <select id="s-mode" title="Race: same expansions per step. Normalized: all finish together.">
-      <option value="race">Race (same steps)</option>
-      <option value="norm">Normalized (finish together)</option>
+</head>
+<body>
+<div class="bar">
+  <button id="btnPlay" class="primary">▶ Start Simulation</button>
+  <button id="btnReset">↺ Reset</button>
+  <label>Speed:
+    <select id="selSpeed">
+      <option value="0.5">0.5×</option>
+      <option value="1" selected>1×</option>
+      <option value="2">2×</option>
+      <option value="4">4×</option>
     </select>
-    <button id="s-all">Show all</button>
-    <button id="s-fit-trip">Zoom: trip</button>
-    <button id="s-fit-all">Zoom: all explored</button>
-    <span id="s-clock" style="color:#444"></span>
-  </div>
-  <input id="s-scrub" type="range" min="0" max="1000" value="0">
-  <div id="s-rank"></div>
-  <div id="s-algos"></div>
+  </label>
+  <input id="scrubber" type="range" min="0" max="1000" value="0" />
+  <span class="badge" id="clock">0.0 / {max_time:.1f} min</span>
+  <span class="badge" id="arrived">Arrived: 0/{len(vehicles)}</span>
 </div>
-"""
+<div id="map"></div>
+<script>
+const DATA = {data_json};
+const map = L.map('map', {{ preferCanvas: true }}).setView(DATA.center, 13);
+L.tileLayer('https://{{s}}.tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png', {{
+  maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+}}).addTo(map);
 
-_SCRIPT = r"""
-(function () {
-  var DATA = /*__DATA__*/null;
-  var AUTOPLAY = false;
-  var mapName = Object.keys(window).filter(function (k) { return /^map_/.test(k); })[0];
-  var map = window[mapName];
-  var ALGOS = DATA.algos;
-  var canvas = L.canvas({ padding: 0.5 });
-  function $(id) { return document.getElementById(id); }
-  function fmt(x) { return Math.round(x).toLocaleString(); }
+// Auto-fit bounds around active routes & emergencies
+const fitPts = [];
+DATA.emergencies.forEach(e => fitPts.push([e.lat, e.lon]));
+DATA.vehicles.forEach(v => v.coords.forEach(c => fitPts.push(c)));
+if (fitPts.length >= 2) {{
+  map.fitBounds(fitPts, {{ padding: [35, 35], maxZoom: 15 }});
+}}
 
-  // Race length: until the slowest algorithm that actually finds a route is done.
-  var finishers = ALGOS.filter(function (a) { return a.found; }).map(function (a) { return a.total; });
-  var TMAX = Math.max.apply(null, (finishers.length ? finishers : ALGOS.map(function (a) { return a.total; })).concat([1]));
+// Coverage bounding box
+if (DATA.bbox) {{
+  const [minLa, minLo, maxLa, maxLo] = DATA.bbox;
+  L.rectangle([[minLa, minLo], [maxLa, maxLo]], {{
+    color: '#1e40af', weight: 3, dashArray: '10 6', fill: false, interactive: false
+  }}).addTo(map);
+}}
 
-  var f = 0, playing = false, last = null, mode = "race";
+// Blocked roads
+DATA.blocked.forEach(line => {{
+  L.polyline(line, {{ color: '#dc2626', weight: 5, dashArray: '8 6', opacity: 0.9 }}).addTo(map);
+}});
 
-  // start / destination pins
-  function pin(ll, text, color) {
-    L.marker(ll, { interactive: false, keyboard: false,
-      icon: L.divIcon({ className: "", iconSize: [26, 26], iconAnchor: [13, 13],
-        html: '<div class="pin" style="background:' + color + '">' + text + '</div>' }) }).addTo(map);
-  }
-  pin(DATA.start, "S", "#2e7d32");
-  pin(DATA.goal, "D", "#c62828");
-  // The page may load while its Streamlit tab is hidden (zero size), where a
-  // fit would pick a nonsense zoom.  Frame the trip once the map is really visible.
-  var fitted = false;
-  function fitOnce() {
-    var sz = map.getSize();
-    if (!fitted && sz.x > 50 && sz.y > 50) {
-      map.invalidateSize();
-      map.fitBounds(DATA.trip_bounds, { padding: [10, 10] });
-      fitted = true;
-    }
-  }
-  fitOnce();
-  if (window.ResizeObserver) {
-    new ResizeObserver(function () { map.invalidateSize(); fitOnce(); }).observe(map.getContainer());
-  }
+// Stations
+DATA.stations.forEach(s => {{
+  const icon = L.divIcon({{
+    className: '',
+    html: `<div style="background:#fff;border:2px solid ${{s.color}};border-radius:12px;padding:2px 6px;font-size:11px;font-weight:700;white-space:nowrap;transform:translate(-50%,-50%);box-shadow:0 1px 4px rgba(0,0,0,0.25);">${{s.icon}} ${{s.id}}</div>`,
+    iconSize: [0, 0]
+  }});
+  L.marker([s.lat, s.lon], {{ icon }}).bindTooltip(`${{s.name}} (${{s.id}})`).addTo(map);
+}});
 
-  // per-algorithm layers and rows
-  ALGOS.forEach(function (a) {
-    a.group = L.layerGroup().addTo(map);
-    a.markers = [];
-    a.head = L.circleMarker([0, 0], { renderer: canvas, radius: 7, color: "#fff", weight: 2,
-      fillColor: a.color, fillOpacity: 1, interactive: false });
-    a.line = a.route.length ? L.polyline(a.route, { color: a.color, weight: 5, opacity: 0.95,
-      interactive: false }) : null;
-    a.visible = true;
-    var row = document.createElement("div");
-    row.className = "algo-row";
-    row.innerHTML = '<input type="checkbox" checked data-a="' + a.name + '">' +
-      '<span class="sw" style="background:' + a.color + '"></span>' +
-      '<span class="nm">' + a.name + '</span>' +
-      '<button class="only" data-only="' + a.name + '">only</button>' +
-      '<span class="st"></span>';
-    $("s-algos").appendChild(row);
-    a.row = row;
-    a.stEl = row.querySelector(".st");
-    a.cb = row.querySelector("input");
-  });
+// Emergencies
+DATA.emergencies.forEach(e => {{
+  const icon = L.divIcon({{
+    className: '',
+    html: `<div style="background:${{e.color}};color:#fff;border:2px solid #fff;border-radius:12px;padding:2px 7px;font-size:11px;font-weight:700;white-space:nowrap;transform:translate(-50%,-50%);box-shadow:0 2px 6px rgba(0,0,0,0.35);">${{e.icon}} ${{e.id}}</div>`,
+    iconSize: [0, 0]
+  }});
+  L.marker([e.lat, e.lon], {{ icon }}).bindTooltip(`${{e.name}} (${{e.id}})`).addTo(map);
+}});
 
-  function setVisible(a, on) {
-    a.visible = on;
-    a.cb.checked = on;
-    if (on) { a.group.addTo(map); } else { map.removeLayer(a.group); }
-  }
+// Draw routes and moving vehicle markers
+const actors = DATA.vehicles.map(v => {{
+  L.polyline(v.coords, {{ color: v.color, weight: 4, opacity: 0.55 }}).bindTooltip(
+    `${{v.icon}} ${{v.resource}}: ${{v.from}} → ${{v.to}} (${{v.time_min}} min)`
+  ).addTo(map);
 
-  function stepsOf(a) { return mode === "race" ? f * TMAX : f * a.total; }
+  // Precompute cumulative segment lengths for smooth interpolation
+  const cum = [0];
+  for (let i = 1; i < v.coords.length; i++) {{
+    const dy = v.coords[i][0] - v.coords[i-1][0];
+    const dx = v.coords[i][1] - v.coords[i-1][1];
+    cum.push(cum[i-1] + Math.hypot(dy, dx));
+  }}
+  const totalLen = cum[cum.length - 1] || 1e-9;
 
-  function render() {
-    var order = [];
-    ALGOS.forEach(function (a) {
-      var s = stepsOf(a);
-      // how many explored points have step <= s (binary search)
-      var lo = 0, hi = a.pts.length;
-      while (lo < hi) { var mid = (lo + hi) >> 1; if (a.pts[mid][2] <= s) { lo = mid + 1; } else { hi = mid; } }
-      while (a.markers.length < lo) {
-        var p = a.pts[a.markers.length];
-        var mk = L.circleMarker([p[0], p[1]], { renderer: canvas, radius: 2.6, stroke: false,
-          fillColor: a.color, fillOpacity: 0.6, interactive: false });
-        a.group.addLayer(mk);
-        a.markers.push(mk);
-      }
-      while (a.markers.length > lo) { a.group.removeLayer(a.markers.pop()); }
-      if (lo > 0) {
-        var q = a.pts[lo - 1];
-        a.head.setLatLng([q[0], q[1]]);
-        if (!a.group.hasLayer(a.head)) { a.group.addLayer(a.head); }
-      } else if (a.group.hasLayer(a.head)) { a.group.removeLayer(a.head); }
+  const vIcon = L.divIcon({{
+    className: '',
+    html: `<div style="background:${{v.color}};color:#fff;border:2px solid #fff;border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:14px;box-shadow:0 2px 6px rgba(0,0,0,0.4);transform:translate(-50%,-50%);">${{v.icon}}</div>`,
+    iconSize: [0, 0]
+  }});
+  const marker = L.marker(v.coords[0], {{ icon: vIcon, zIndexOffset: 500 }})
+    .bindTooltip(`${{v.icon}} ${{v.id}} (${{v.from}} → ${{v.to}})`)
+    .addTo(map);
+  return {{ v, cum, totalLen, marker }};
+}});
 
-      var done = s >= a.total - 1e-9;
-      if (a.line) {
-        if (done && a.found) { if (!a.group.hasLayer(a.line)) { a.group.addLayer(a.line); } }
-        else if (a.group.hasLayer(a.line)) { a.group.removeLayer(a.line); }
-      }
-      var txt;
-      a.row.className = "algo-row";
-      if (done && a.found) {
-        txt = "found " + a.dist.toFixed(2) + " km, cost " + a.cost.toFixed(2) + " (" + fmt(a.total) + " expanded)";
-        a.row.className = "algo-row done";
-      } else if (done) {
-        txt = (a.status === "resource_limit" ? "stopped at its resource limit" : "no path found") +
-              " (" + fmt(a.total) + " expanded)";
-        a.row.className = "algo-row fail";
-      } else {
-        txt = "searching... " + fmt(Math.min(s, a.total)) + " / " + fmt(a.total) + " expanded";
-      }
-      if (a.capped) { txt += " [recording capped]"; }
-      a.stEl.textContent = txt;
-    });
-    $("s-clock").textContent = mode === "race"
-      ? "step " + fmt(f * TMAX) + " / " + fmt(TMAX)
-      : Math.round(f * 100) + "% of each search";
-    var fin = ALGOS.filter(function (a) { return a.found; })
-      .sort(function (x, y) { return x.total - y.total; })
-      .map(function (a) { return a.name + " (" + fmt(a.total) + ")"; });
-    $("s-rank").textContent = fin.length
-      ? "Fewest expansions first: " + fin.join(" < ") : "No algorithm found a route.";
-  }
+function posAt(actor, frac) {{
+  const f = Math.max(0, Math.min(1, frac));
+  const target = f * actor.totalLen;
+  const pts = actor.v.coords;
+  const cum = actor.cum;
+  for (let i = 1; i < cum.length; i++) {{
+    if (cum[i] >= target) {{
+      const seg = cum[i] - cum[i-1] || 1e-9;
+      const t = (target - cum[i-1]) / seg;
+      return [
+        pts[i-1][0] + t * (pts[i][0] - pts[i-1][0]),
+        pts[i-1][1] + t * (pts[i][1] - pts[i-1][1]),
+      ];
+    }}
+  }}
+  return pts[pts.length - 1];
+}}
 
-  function tick(ts) {
-    if (!playing) { return; }
-    if (last === null) { last = ts; }
-    var dt = (ts - last) / 1000; last = ts;
-    var dur = 150 / Number($("s-speed").value);      // seconds for the whole run
-    f = Math.min(1, f + dt / dur);
-    $("s-scrub").value = Math.round(f * 1000);
-    render();
-    if (f >= 1) { playing = false; $("s-play").innerHTML = "&#9654; Replay"; return; }
-    requestAnimationFrame(tick);
-  }
+let simTime = 0;
+let playing = false;
+let lastTs = null;
+const btnPlay = document.getElementById('btnPlay');
+const btnReset = document.getElementById('btnReset');
+const selSpeed = document.getElementById('selSpeed');
+const scrubber = document.getElementById('scrubber');
+const clockEl = document.getElementById('clock');
+const arrivedEl = document.getElementById('arrived');
 
-  $("s-play").onclick = function () {
-    if (playing) { playing = false; $("s-play").innerHTML = "&#9654; Play"; return; }
-    if (f >= 1) { f = 0; }
-    playing = true; last = null; $("s-play").innerHTML = "&#10074;&#10074; Pause";
-    requestAnimationFrame(tick);
-  };
-  $("s-restart").onclick = function () {
-    f = 0; $("s-scrub").value = 0; render();
-    if (!playing) { $("s-play").innerHTML = "&#9654; Play"; }
-  };
-  $("s-scrub").oninput = function () {
-    playing = false; $("s-play").innerHTML = "&#9654; Play";
-    f = Number(this.value) / 1000; render();
-  };
-  $("s-mode").onchange = function () { mode = this.value; render(); };
-  $("s-fit-trip").onclick = function () { map.fitBounds(DATA.trip_bounds, { padding: [10, 10] }); };
-  $("s-fit-all").onclick = function () { map.fitBounds(DATA.bounds, { padding: [10, 10] }); };
-  $("s-all").onclick = function () { ALGOS.forEach(function (a) { setVisible(a, true); }); };
-  $("s-algos").onclick = function (ev) {
-    var t = ev.target;
-    if (t.dataset && t.dataset.only) {
-      ALGOS.forEach(function (a) { setVisible(a, a.name === t.dataset.only); });
-    } else if (t.dataset && t.dataset.a) {
-      var a = ALGOS.filter(function (x) { return x.name === t.dataset.a; })[0];
-      setVisible(a, t.checked);
-    }
-  };
+function render() {{
+  let arrived = 0;
+  actors.forEach(a => {{
+    const dur = Math.max(a.v.time_min, 0.05);
+    const frac = simTime / dur;
+    if (frac >= 1.0) arrived++;
+    a.marker.setLatLng(posAt(a, frac));
+  }});
+  clockEl.textContent = `${{simTime.toFixed(1)}} / ${{DATA.max_time.toFixed(1)}} min`;
+  arrivedEl.textContent = `Arrived: ${{arrived}}/${{actors.length}}`;
+  scrubber.value = Math.round((simTime / DATA.max_time) * 1000);
+}}
+
+function tick(ts) {{
+  if (!playing) {{ lastTs = null; return; }}
+  if (lastTs === null) lastTs = ts;
+  const dtSec = (ts - lastTs) / 1000.0;
+  lastTs = ts;
+  // 1x plays the entire simulation over ~10 seconds regardless of real minutes
+  const simRate = (DATA.max_time / 10.0) * parseFloat(selSpeed.value);
+  simTime = Math.min(DATA.max_time, simTime + dtSec * simRate);
   render();
-  if (AUTOPLAY) { setTimeout(function () { $("s-play").click(); }, 400); }
-})();
+  if (simTime >= DATA.max_time) {{
+    playing = false;
+    btnPlay.textContent = '▶ Replay Simulation';
+  }} else {{
+    requestAnimationFrame(tick);
+  }}
+}}
+
+btnPlay.onclick = () => {{
+  if (simTime >= DATA.max_time) simTime = 0;
+  playing = !playing;
+  btnPlay.textContent = playing ? '⏸ Pause' : '▶ Resume';
+  if (playing) requestAnimationFrame(tick);
+}};
+
+btnReset.onclick = () => {{
+  playing = false;
+  simTime = 0;
+  btnPlay.textContent = '▶ Start Simulation';
+  render();
+}};
+
+scrubber.oninput = () => {{
+  playing = false;
+  btnPlay.textContent = '▶ Resume';
+  simTime = (parseFloat(scrubber.value) / 1000.0) * DATA.max_time;
+  render();
+}};
+
+render();
+</script>
+</body>
+</html>
 """

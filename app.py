@@ -1,1311 +1,1107 @@
 """
-app.py — Streamlit dashboard for "Intelligent Vehicle Routing in Dhaka".
+app.py — Interactive Streamlit Dashboard for:
+"Emergency Resource Allocation & Routing Simulation Using CSP Algorithms"
+
+Reuses the exact Dhaka OSM road graph (~3,125 nodes in Central Dhaka) and
+preserves the clean light OpenStreetMap + Streamlit visual style of the
+previous assignment while providing full manual cursor-based controls,
+simultaneous multi-emergency CSP solving, AC-3 inspection, live dispatch
+animation, and fair 3-algorithm comparison.
 
 Run:
-    streamlit run app.py -- --osm ~/Downloads/dhaka_central_roads.osm
-
-Features: start/destination selection (map click or place search), map-file and
-network choice, scenario + day/night, weight sliders, incident/closure editing,
-run a single algorithm or Compare All Six, browser-side expansion replay with
-Play/Pause, comparison table + charts, CSV and map export.
+    streamlit run app.py
 """
 
 from __future__ import annotations
 
-import argparse
-import math
+import importlib
 import os
-import pickle
-import uuid
-from copy import deepcopy
-from typing import Dict, List
+from typing import Dict, List, Optional, Set
 
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+from streamlit_folium import st_folium
 
 import config
-from graph_data import (RoadGraph, NodeIndex, junction_index, load_graph,
-                        place_index, subgraph_bbox)
-from scenarios import (build_scenario, manual_scenario, scenario_stats,
-                       SCENARIO_NAMES, Scenario, LOCAL_EFFECTS, CLOSING_EFFECTS,
-                       apply_local_conditions, with_reverse)
-from cost_function import explain_example
-from heuristics import verify_heuristic
-from search_algorithms import ALGORITHMS, ProblemInstance, run_algorithm, SearchResult
-import map_coverage
-import path_view
-import simulation
+import models
+import routing
+import csp_core
+import ac3
+import solvers
+import demo_scenarios
 import visualizer as viz
-from road_edits import PARAMETERS, replay_edits, replace_edit, compare_routes
+import simulation
 
-st.set_page_config(page_title="Dhaka AI Routing", layout="wide",
-                   initial_sidebar_state="expanded")
+# Live hot-reload guard: if Streamlit kept older module versions in sys.modules
+# from an earlier session, reload all project modules in dependency order.
+if getattr(viz, "_SCHEMA_VER", 0) != 4 or not hasattr(config, "describe_bbox"):
+    for _mod in (config, models, routing, csp_core, ac3, solvers, demo_scenarios, viz, simulation):
+        importlib.reload(_mod)
+
+from ac3 import run_preprocessing
+from csp_core import build_csp, clone_csp
+from demo_scenarios import (
+    DEMO_SCENARIO_NAMES,
+    create_default_stations,
+    generate_random_scenario,
+    load_demo_scenario,
+)
+from graph_data import NodeIndex, RoadGraph, load_graph, subgraph_bbox
+from models import Emergency, SolverResult, SolverStatus, Station
+from routing import build_routing_table, find_nearest_edge, paired_edge_ids
+from simulation import build_dispatch_animation_html
+from solvers import (
+    run_all_and_compare,
+    solve_backjumping,
+    solve_backtracking,
+    solve_min_conflicts,
+)
+
+st.set_page_config(
+    page_title="Dhaka Emergency CSP Routing",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# Explicit text colors so cards stay crystal-clear in both Dark Mode and Light Mode
+st.markdown(
+    """
+    <style>
+    .block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
+    .legend-bar {
+        display: flex; flex-wrap: wrap; gap: 14px; align-items: center;
+        background: #f8fafc; color: #0f172a !important;
+        border: 1px solid #cbd5e1; border-radius: 8px;
+        padding: 8px 14px; font-size: 13px; margin-bottom: 10px;
+    }
+    .legend-item {
+        display: inline-flex; align-items: center; gap: 6px;
+        font-weight: 700; color: #0f172a !important;
+    }
+    .dot { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+    .bbox-banner {
+        background: linear-gradient(90deg, #eff6ff 0%, #f8fafc 100%);
+        border: 1.5px solid #93c5fd;
+        border-left: 5px solid #1d4ed8;
+        border-radius: 8px;
+        padding: 10px 16px;
+        margin-bottom: 12px;
+        font-size: 13.5px;
+        color: #0f172a !important;
+    }
+    .bbox-banner code {
+        background: #dbeafe; color: #1e3a8a !important;
+        padding: 1px 5px; border-radius: 4px; font-weight: 700;
+    }
+    .bbox-grid {
+        display: flex; flex-wrap: wrap; gap: 18px; margin-top: 5px;
+        font-size: 13px; color: #0f172a !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
 # --------------------------------------------------------------------------- #
-# CLI args (Streamlit passes extras after `--`)
+# Cached Graph Loading (Preset Boxes + Custom N/S/W/E Rectangular Box)
 # --------------------------------------------------------------------------- #
-def parse_cli() -> argparse.Namespace:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--osm", default=config.DEFAULT_OSM_FILE)
-    ap.add_argument("--no-simplify", action="store_true")
-    known, _ = ap.parse_known_args()
-    return known
+SCOPE_EXPANDED = "Expanded Central Dhaka Box (~11,547 nodes)"
+SCOPE_FULL = "Full Dhaka OSM Box (30,444 nodes)"
+SCOPE_COMPACT = "Compact Core Box (~3,125 nodes)"
+SCOPE_CUSTOM = "Custom Rectangular Box (Set N/S/W/E)"
+
+PRESET_BBOXES = {
+    SCOPE_EXPANDED: config.DEMO_REGION_BBOX,
+    SCOPE_FULL: config.FULL_DHAKA_BBOX,
+    SCOPE_COMPACT: config.COMPACT_CORE_BBOX,
+}
 
 
-CLI = parse_cli()
-
-
-def map_file_options() -> List[str]:
-    """The --osm file plus the known Dhaka extracts that exist on disk."""
-    candidates = [
-        os.path.abspath(os.path.expanduser(CLI.osm)),
-        os.path.expanduser("~/Downloads/dhaka_central_roads.osm"),
-        config.BUNDLED_OSM_FILE,
-    ]
-    # The same map can exist in two places (Downloads and the bundled data/ copy);
-    # list each file name once, preferring the earlier path.
-    seen, out = set(), []
-    for p in candidates:
-        p = os.path.abspath(p)
-        name = os.path.basename(p).lower()
-        if name not in seen and os.path.exists(p):
-            seen.add(name)
-            out.append(p)
-    return out or [CLI.osm]
-
-
-# --------------------------------------------------------------------------- #
-# Cached heavy resources (keyed by file + options, shared across sessions)
-# --------------------------------------------------------------------------- #
-@st.cache_resource(show_spinner="Loading & building road graph …")
-def get_full_graph(osm_file: str, simplify: bool) -> RoadGraph:
-    cfg = config.AppConfig(osm_file=osm_file, simplify=simplify)
+@st.cache_resource(show_spinner="Loading full Dhaka road network …")
+def get_base_full_graph() -> RoadGraph:
+    cfg = config.AppConfig(osm_file=config.DEFAULT_OSM_FILE, simplify=True)
     return load_graph(cfg, use_cache=True, verbose=False)
 
 
-@st.cache_resource(show_spinner="Extracting demo region …")
-def get_region_graph(osm_file: str, simplify: bool) -> RoadGraph:
-    g = get_full_graph(osm_file, simplify)
-    return subgraph_bbox(g, config.DEMO_REGION_BBOX, verbose=False)
+@st.cache_resource(show_spinner="Extracting Dhaka bounding-box subgraph …")
+def get_graph_for_bbox(
+    bbox: tuple[float, float, float, float],
+    is_full: bool = False,
+) -> tuple[RoadGraph, NodeIndex]:
+    full_g = get_base_full_graph()
+    if is_full:
+        return full_g, NodeIndex(full_g)
+    sg = subgraph_bbox(full_g, bbox, verbose=False)
+    return sg, NodeIndex(sg)
 
 
-@st.cache_resource(show_spinner="Indexing places …")
-def get_indexes(osm_file: str, simplify: bool, network: str):
-    g = (get_region_graph(osm_file, simplify) if network == REGION
-         else get_full_graph(osm_file, simplify))
-
-    # Fast path for bundled full network: load prebuilt place & junction indices
-    if network != REGION and simplify and os.path.basename(osm_file).lower() == os.path.basename(config.BUNDLED_OSM_FILE).lower():
-        from graph_data import GRAPH_FORMAT_VERSION
-        import gzip
-        bundled_idx = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)),
-            "data",
-            f"dhaka_indices_v{GRAPH_FORMAT_VERSION}.pkl.gz",
-        )
-        if os.path.exists(bundled_idx):
-            try:
-                with gzip.open(bundled_idx, "rb") as fh:
-                    p_idx, j_idx = pickle.load(fh)
-                return NodeIndex(g), p_idx, j_idx
-            except Exception:
-                pass
-    return NodeIndex(g), place_index(g), junction_index(g)
-
-
-@st.cache_resource
-def get_coverage(osm_file: str, simplify: bool, network: str) -> dict:
-    g = (get_region_graph(osm_file, simplify) if network == REGION
-         else get_full_graph(osm_file, simplify))
-    return map_coverage.analyse(g, get_node_names(osm_file, simplify, network))
-
-
-@st.cache_resource
-def get_node_names(osm_file: str, simplify: bool, network: str) -> Dict[int, str]:
-    """node -> short road label (the junction label without pin and coordinates)."""
-    junctions = get_indexes(osm_file, simplify, network)[2]
-    return {n: label[2:].split(" — ")[0] for label, n in junctions.items()}
-
-
-COLOR_COST = "Total route cost (follows my weights)"
-COLOR_TRAFFIC = "Traffic only"
-FULL = "Full network (whole map file)"
-REGION = "Central demo region (small)"
-
-
-@st.cache_resource(show_spinner="Drawing roads …", max_entries=6)
-def get_base_map_blob(_graph: RoadGraph, _scenario: Scenario, osm_file: str,
-                      network: str, scenario_name: str, rev: int,
-                      offline: bool, color_mode: str, weights: tuple,
-                      night: bool, limits: tuple, simplify: bool,
-                      _session_id: str = "") -> bytes:
-    """
-    The road layer, drawn once and cached as pickled bytes.  Only the arguments
-    without a leading underscore form the cache key; ``rev`` changes whenever
-    roads are edited.
-
-    st_folium attaches the trip layer (route, markers, explored nodes) to the
-    map object it is given, so every rerun must start from a fresh copy of the
-    pristine map.  Because the road layer is identical each time, st_folium sees
-    an unchanged map: it keeps the user's pan/zoom and only swaps the trip layer.
-    """
-    m = viz.base_map(_graph, offline=offline, zoom=13 if network == REGION else 12)
-    cost = color_mode == COLOR_COST
-    viz.add_roads(m, _graph, _scenario, max_edges=9000,
-                  include_minor=(network == REGION),
-                  weights=weights if cost else None, night=night)
-    viz.add_legend(m, settings=[
-        f"Network: {'central demo region' if network == REGION else 'full network'} "
-        f"({_graph.num_nodes():,} nodes)",
-        f"Scenario: {scenario_name}, {'night' if night else 'day'}",
-        f"Weights: wT {weights[0]:.2f} · wC {weights[1]:.2f} · wS {weights[2]:.2f}",
-        f"Limits: {limits[0]:g} s · {limits[1]:,} expansions · IDS depth {limits[2]}",
-    ], cost_mode=cost)
-    return pickle.dumps((m, m.get_bounds()), protocol=pickle.HIGHEST_PROTOCOL)
-
-
-def load_base_map(blob: bytes):
-    """Fresh copy of the cached map, with its bounds precomputed."""
-    m, bounds = pickle.loads(blob)
-    m.get_bounds = lambda: bounds      # st_folium calls this on every rerun
-    return m
-
-
-def frame_view(nodes) -> None:
-    """Centre and zoom the map on the given nodes (used for a new trip)."""
-    pts = [graph.coord(n) for n in nodes if n in graph.nodes]
-    if not pts:
-        st.session_state.view = None
-        return
-    if len(set(pts)) == 1:
-        st.session_state.view = (pts[0], 15)
-        return
-    lats, lons = [p[0] for p in pts], [p[1] for p in pts]
-    clat, clon = (min(lats) + max(lats)) / 2, (min(lons) + max(lons)) / 2
-    span_lat = max(max(lats) - min(lats), 1e-4) * 1.5
-    span_lon = max(max(lons) - min(lons), 1e-4) * 1.5
-    # Degrees visible at zoom z in a ~700 x 560 px map: 984/2^z (lon), 722/2^z (lat)
-    z = min(math.log2(984 / span_lon), math.log2(722 / span_lat))
-    st.session_state.view = ((clat, clon), int(max(10, min(17, math.floor(z)))))
+st.session_state.setdefault("map_scope", SCOPE_EXPANDED)
+st.session_state.setdefault("active_bbox", config.DEMO_REGION_BBOX)
+graph, node_index = get_graph_for_bbox(
+    st.session_state.active_bbox,
+    is_full=(st.session_state.map_scope == SCOPE_FULL),
+)
 
 
 # --------------------------------------------------------------------------- #
-# Session state
+# Session State Initialization & Invalidation
 # --------------------------------------------------------------------------- #
-def init_state():
+def invalidate_results(reason: str = "") -> None:
+    """Clear stale preprocessing and solver outputs whenever scenario changes."""
+    st.session_state.routing_table = None
+    st.session_state.csp_problem = None
+    st.session_state.prep_result = None
+    st.session_state.solver_results = {}
+    st.session_state.active_solver_view = None
+    if reason:
+        st.session_state.flash_msg = reason
+
+
+def init_state() -> None:
+    """
+    Ensure every session_state key exists using setdefault (prevents KeyError /
+    AttributeError across live hot-reloads), and migrate older sessions cleanly.
+    """
     ss = st.session_state
-    ss.setdefault("start", None)
-    ss.setdefault("goal", None)
-    ss.setdefault("results", {})          # name -> SearchResult
-    ss.setdefault("scenario_obj", None)
-    ss.setdefault("scenario_sig", None)   # signature to detect rebuild need
-    ss.setdefault("last_click", None)     # last map click already handled
-    ss.setdefault("flash", None)          # message to show after a rerun
-    ss.setdefault("scenario_rev", 0)      # bumped on every road edit
-    ss.setdefault("local_edits", [])      # stretches changed in Edit roads
-    ss.setdefault("view", None)           # ((lat, lon), zoom) to frame, or None
-    ss.setdefault("map_session_id", uuid.uuid4().hex)
-    ss.setdefault("edit_reference", None)
-    ss.setdefault("replan_comparison", [])
+
+    # Migrate stale session if upgrading from an earlier schema version
+    if ss.get("app_schema_ver") != 4:
+        ss.app_schema_ver = 4
+        ss.map_scope = SCOPE_EXPANDED
+        ss.active_bbox = config.DEMO_REGION_BBOX
+        g_init, idx_init = get_graph_for_bbox(config.DEMO_REGION_BBOX, is_full=False)
+        ss.stations = create_default_stations(g_init, idx_init)
+        ss.next_st_num = len(ss.stations) + 1
+        ss.routing_table = None
+        ss.csp_problem = None
+        ss.prep_result = None
+        ss.solver_results = {}
+        ss.active_solver_view = None
+
+    ss.setdefault("stations", create_default_stations(graph, node_index))
+    ss.setdefault("emergencies", [])
+    ss.setdefault("blocked_edges", set())
+    ss.setdefault("next_emg_num", 1)
+    ss.setdefault("next_st_num", len(ss.stations) + 1)
+    ss.setdefault("selected_emergency_id", None)
+    ss.setdefault("selected_station_id", None)
+    ss.setdefault("relocating_target", None)
+    ss.setdefault("last_click", None)
+    ss.setdefault(
+        "flash_msg",
+        "Click on the map in 'Place Emergency' mode to add emergencies, or load a demo scenario from the sidebar.",
+    )
+    ss.setdefault("speed_kmh", config.DEFAULT_SPEED_KMH)
+    ss.setdefault("use_mrv", False)
+    ss.setdefault("ls_max_iter", config.DEFAULT_MAX_LS_ITERATIONS)
+    ss.setdefault("ls_restarts", config.DEFAULT_MAX_LS_RESTARTS)
+    ss.setdefault("ls_seed", config.GLOBAL_SEED)
+    ss.setdefault("offline_map", False)
+    ss.setdefault("show_roads", True)
+    ss.setdefault("show_nodes", True)
+    ss.setdefault("show_station_names", True)
+    ss.setdefault("show_coverage_box", True)
+    ss.setdefault("routing_table", None)
+    ss.setdefault("csp_problem", None)
+    ss.setdefault("prep_result", None)
+    ss.setdefault("solver_results", {})
+    ss.setdefault("active_solver_view", None)
 
 
 init_state()
+# Re-fetch graph after possible migration so `graph` always matches `ss.active_bbox`
+graph, node_index = get_graph_for_bbox(
+    st.session_state.active_bbox,
+    is_full=(st.session_state.map_scope == SCOPE_FULL),
+)
 
 
-# --------------------------------------------------------------------------- #
-# Sidebar controls
-# --------------------------------------------------------------------------- #
-st.sidebar.title("🚗 Dhaka AI Routing")
-st.sidebar.caption("Classical AI search on a real OpenStreetMap road network")
-
-osm_file = st.sidebar.selectbox(
-    "Map file", map_file_options(), format_func=os.path.basename,
-    help="Central Dhaka road extract from OpenStreetMap.")
-simplify = not CLI.no_simplify
-network = st.sidebar.radio(
-    "Network", [FULL, REGION],
-    help="DFS and IDS are slow on the full network; the small central region "
-         "lets them finish.")
-graph = (get_region_graph(osm_file, simplify) if network == REGION
-         else get_full_graph(osm_file, simplify))
-node_index, named_places, junctions = get_indexes(osm_file, simplify, network)
-# Named roads and landmarks first, then every single junction.
-places = {**named_places, **junctions}
-
-st.sidebar.markdown(
-    f"**Graph:** {graph.num_nodes():,} nodes · {graph.num_edges():,} directed edges  \n"
-    f"**Searchable:** {len(named_places):,} roads/places + "
-    f"{len(junctions):,} junctions (every node)")
-
-scenario_name = st.sidebar.selectbox("Scenario", SCENARIO_NAMES, index=0)
-night = st.sidebar.toggle("Night-time (use S_night)",
-                          value=(scenario_name == "night"))
-
-st.sidebar.subheader("Cost weights (must sum to 1)")
-wT = st.sidebar.slider("Traffic  wT", 0.0, 1.0, 0.5, 0.05)
-wC = st.sidebar.slider("Condition wC", 0.0, 1.0, 0.3, 0.05)
-wS = st.sidebar.slider("Safety   wS", 0.0, 1.0, 0.2, 0.05)
-if wT + wC + wS <= 0:
-    st.sidebar.error("At least one weight must be above 0; using the defaults.")
-    weights = config.Weights()
-else:
-    if abs(wT + wC + wS - 1.0) > 1e-9:
-        st.sidebar.warning(f"Weights sum to {wT + wC + wS:.2f}; they are "
-                           "normalised to 1.")
-    weights = config.Weights.normalized(wT, wC, wS)
-st.sidebar.caption(f"Effective: wT={weights.traffic:.2f}, wC={weights.condition:.2f}, "
-                   f"wS={weights.safety:.2f}")
-
-st.sidebar.subheader("Resource limits")
-timeout_s = st.sidebar.number_input("Timeout per search (s)", 1.0, 120.0, 10.0, 1.0)
-exp_budget = st.sidebar.number_input("Expansion budget", 1000, 5_000_000,
-                                     400_000, 1000)
-ids_depth = st.sidebar.number_input("IDS max depth", 5, 2000, 120, 5)
-limits = config.Limits(timeout_s=timeout_s, expansion_budget=int(exp_budget),
-                       ids_max_depth=int(ids_depth))
-
-cfg = config.AppConfig(osm_file=osm_file, weights=weights, limits=limits)
-
-st.sidebar.subheader("Display")
-st.sidebar.slider("Map height (px)", 380, 1000, 540, 20, key="map_height",
-                  help="Make the map taller on a big screen, shorter on a small laptop.")
-st.sidebar.radio("Road colours show", [COLOR_COST, COLOR_TRAFFIC], key="color_mode",
-                 help="Total cost uses your weights, the day/night switch and the "
-                      "scenario, so the colours change when you change them.")
-
-# Everything in the sidebar that changes a route's cost or a search's limits.  When
-# one of them changes, routes computed under the old values are dropped and, if a
-# start and destination are set, recomputed (Auto-run).
-def queue_settings_replan(message: str) -> None:
-    if "pending_replan" not in st.session_state:
-        st.session_state.pending_replan = {
-            "before": dict(st.session_state.results),
-            "trip": (osm_file, network, st.session_state.start, st.session_state.goal),
-        }
-    st.session_state.results = {}
-    st.session_state.previous_routes = {}
-    st.session_state.replan_comparison = []
-    st.session_state.auto_run = True
-    if st.session_state.start is not None and st.session_state.goal is not None:
-        st.session_state.flash = message + " Auto-run recalculates; otherwise press Run."
+def _ensure_preprocessed() -> bool:
+    """Build routing table + CSP and run AC-3 preprocessing if not already fresh."""
+    if not st.session_state.emergencies:
+        st.session_state.flash_msg = "Add at least one emergency on the map first."
+        return False
+    if st.session_state.prep_result is not None and st.session_state.csp_problem is not None:
+        return True
+    rt = build_routing_table(
+        graph,
+        st.session_state.stations,
+        st.session_state.emergencies,
+        st.session_state.blocked_edges,
+        st.session_state.speed_kmh,
+    )
+    csp = build_csp(st.session_state.stations, st.session_state.emergencies, rt)
+    prep = run_preprocessing(csp)
+    st.session_state.routing_table = rt
+    st.session_state.csp_problem = csp
+    st.session_state.prep_result = prep
+    return True
 
 
-settings_sig = (round(weights.traffic, 4), round(weights.condition, 4),
-                round(weights.safety, 4), bool(night), float(timeout_s),
-                int(exp_budget), int(ids_depth))
-if st.session_state.get("settings_sig") not in (None, settings_sig):
-    queue_settings_replan("Weights, day/night or search limits changed.")
-st.session_state.settings_sig = settings_sig
-map_style_args = (st.session_state.get("color_mode", COLOR_COST),
-                  (round(weights.traffic, 4), round(weights.condition, 4),
-                   round(weights.safety, 4)), bool(night),
-                  (float(timeout_s), int(exp_budget), int(ids_depth)))
-
-
-# --------------------------------------------------------------------------- #
-# Scenario (frozen snapshot) — rebuild only when inputs change
-# --------------------------------------------------------------------------- #
-def rebuild_scenario():
-    if scenario_name == "manual":
-        sc_ = manual_scenario(graph, night=night, seed=cfg.seed)
+def _run_single_solver(key: str) -> None:
+    if not _ensure_preprocessed():
+        return
+    csp_copy = clone_csp(st.session_state.csp_problem)
+    if key == "Backtracking":
+        res = solve_backtracking(
+            csp_copy, graph, st.session_state.stations, st.session_state.emergencies,
+            st.session_state.blocked_edges, st.session_state.speed_kmh,
+            use_mrv=st.session_state.use_mrv, record_trace=True,
+        )
+    elif key == "Backjumping (CBJ)":
+        res = solve_backjumping(
+            csp_copy, graph, st.session_state.stations, st.session_state.emergencies,
+            st.session_state.blocked_edges, st.session_state.speed_kmh,
+            use_mrv=st.session_state.use_mrv, record_trace=True,
+        )
     else:
-        sc_ = build_scenario(graph, scenario_name, seed=cfg.seed)
-    st.session_state.scenario_obj = sc_
-    st.session_state.baseline_scenario = deepcopy(sc_)
-    st.session_state.local_edits = []         # stretches the user changed
-    st.session_state.edit_reference = None
-    st.session_state.replan_comparison = []
-    st.session_state.previous_routes = {}
-    st.session_state.results = {}
-    st.session_state.scenario_rev += 1
+        res = solve_min_conflicts(
+            csp_copy, graph, st.session_state.stations, st.session_state.emergencies,
+            st.session_state.blocked_edges, st.session_state.speed_kmh,
+            max_iterations=int(st.session_state.ls_max_iter),
+            max_restarts=int(st.session_state.ls_restarts),
+            seed=int(st.session_state.ls_seed),
+            record_trace=True,
+        )
+    st.session_state.solver_results[key] = res
+    st.session_state.active_solver_view = key
+    st.session_state.flash_msg = f"{key}: {res.status.value} ({res.elapsed_ms:.2f} ms)."
 
 
-scenario_sig = (osm_file, network, scenario_name, cfg.seed, simplify)
-if st.session_state.scenario_sig != scenario_sig or st.session_state.scenario_obj is None:
-    previous_sig = st.session_state.scenario_sig
-    if previous_sig is not None and previous_sig[:2] == scenario_sig[:2]:
-        queue_settings_replan("Scenario changed: using its new road conditions.")
-    rebuild_scenario()
-    st.session_state.scenario_sig = scenario_sig
-    st.session_state.view = None
-if st.sidebar.button("↺ Reset road edits", help="Discard closures/edits and "
-                     "restore the selected scenario's simulated values."):
-    st.session_state.reset_before = dict(st.session_state.results)
-    rebuild_scenario()
-    st.session_state.flash = "Road edits reset."
-sc: Scenario = st.session_state.scenario_obj
-sc.night = night
-
-# A start/goal from another map file or network may not exist in this graph.
-for key in ("start", "goal"):
-    if st.session_state[key] is not None and st.session_state[key] not in graph.nodes:
-        st.session_state[key] = None
-        st.session_state.results = {}
-
-
-# --------------------------------------------------------------------------- #
-# Start / destination selection helpers
-# --------------------------------------------------------------------------- #
-# Callbacks run before the next script run, so they read the place list from
-# session state rather than from a variable of the previous run.
-st.session_state.places_map = places
-
-
-def set_point(which: str, node: int, label: str = "") -> None:
-    st.session_state[which] = node
-    st.session_state[f"{which}_label"] = label     # what the user picked, if anything
-    st.session_state.results = {}
-    st.session_state.auto_run = True
-    st.session_state.edit_reference = None
-    st.session_state.replan_comparison = []
-    st.session_state.previous_routes = {}
-    st.session_state.pop("pending_replan", None)
-
-
-def _picked(which: str) -> None:
-    label = st.session_state.get(f"pick_{which}")
-    node = st.session_state.get("places_map", {}).get(label) if label else None
-    if node is None:
+def _run_compare_all() -> None:
+    if not st.session_state.emergencies:
+        st.session_state.flash_msg = "Add at least one emergency on the map first."
         return
-    set_point(which, node, label)
-    frame_view([n for n in (st.session_state.start, st.session_state.goal)
-                if n is not None])
-
-
-def pick_start_cb() -> None:
-    _picked("start")
-
-
-def pick_goal_cb() -> None:
-    _picked("goal")
-
-
-# --------------------------------------------------------------------------- #
-# Header + tabs (compact, so the map fits a laptop screen)
-# --------------------------------------------------------------------------- #
-st.markdown("""
-<style>
-  .block-container { padding-top: 2.6rem; padding-bottom: 1rem; }
-  section[data-testid="stSidebar"] { width: 270px !important; min-width: 270px !important; }
-  .app-title { font-size: 1.35rem; font-weight: 700; margin: 0; line-height: 1.3; }
-  .app-sub { font-size: 0.78rem; color: #6b6b6b; margin: 0 0 0.2rem 0; }
-  div[data-testid="stTabs"] button p { font-size: 0.95rem; }
-</style>
-<p class="app-title">🚗 Intelligent Vehicle Routing in Dhaka</p>
-<p class="app-sub">Map data © OpenStreetMap contributors (ODbL). Traffic, condition and
-safety values are <b>simulated</b>, not live data.</p>
-""", unsafe_allow_html=True)
-if st.session_state.flash:
-    st.success(st.session_state.flash)
-    st.session_state.flash = None
-
-tab_map, tab_compare, tab_edit, tab_about = st.tabs(
-    ["🗺️ Map & Run", "📊 Compare", "🛠️ Edit roads", "📄 About / validation"])
+    rt = build_routing_table(
+        graph,
+        st.session_state.stations,
+        st.session_state.emergencies,
+        st.session_state.blocked_edges,
+        st.session_state.speed_kmh,
+    )
+    base_csp, prep, results = run_all_and_compare(
+        graph=graph,
+        stations=st.session_state.stations,
+        emergencies=st.session_state.emergencies,
+        routing_table=rt,
+        blocked_edges=st.session_state.blocked_edges,
+        speed_kmh=st.session_state.speed_kmh,
+        use_mrv=st.session_state.use_mrv,
+        max_ls_iterations=int(st.session_state.ls_max_iter),
+        max_ls_restarts=int(st.session_state.ls_restarts),
+        seed=int(st.session_state.ls_seed),
+    )
+    st.session_state.routing_table = rt
+    st.session_state.csp_problem = base_csp
+    st.session_state.prep_result = prep
+    st.session_state.solver_results = results
+    # Pick first solved algorithm for map display (prefer CBJ -> Backtracking -> Local Search)
+    for pref in ("Backjumping (CBJ)", "Backtracking", "Local Search (Min-Conflicts)"):
+        if results[pref].status == SolverStatus.SOLVED:
+            st.session_state.active_solver_view = pref
+            break
+    else:
+        st.session_state.active_solver_view = "Backtracking"
+    st.session_state.flash_msg = "Ran AC-3 + all 3 CSP solvers on identical isolated snapshots."
 
 
 # --------------------------------------------------------------------------- #
-# Helpers
+# Sidebar Controls
 # --------------------------------------------------------------------------- #
-VIEW_MAP = "🗺️ Map"
-VIEW_SIM = "🎬 Simulation"
-VIEW_PATH = "🧭 Path"
-VIEW_COVER = "📍 Coverage"
+st.sidebar.title("🚨 Dhaka Emergency CSP")
+scope_options = [SCOPE_EXPANDED, SCOPE_FULL, SCOPE_COMPACT, SCOPE_CUSTOM]
+chosen_scope = st.sidebar.selectbox(
+    "Dhaka Coverage Box (Boundary)",
+    scope_options,
+    index=scope_options.index(st.session_state.map_scope) if st.session_state.map_scope in scope_options else 0,
+    help="Select a preset Dhaka bounding box or adjust all 4 sides (South/North/West/East) manually.",
+)
 
-
-def build_problem() -> ProblemInstance:
-    return ProblemInstance(graph, sc.get, cfg.weights, sc.night, cfg.limits)
-
-
-def run_selected(names: List[str], show_simulation: bool = False) -> None:
-    s, g = st.session_state.start, st.session_state.goal
-    if s is None or g is None:
-        st.warning("Select a start and a destination first.")
-        return
-    prob = build_problem()
-    results: Dict[str, SearchResult] = {}
-    # Say what is running and what has finished, so a slow IDS does not
-    # look like a frozen app.
-    slow_note = {
-        "IDS": f"IDS repeats DFS for every depth limit, so it is the slowest "
-               f"(it stops after {cfg.limits.timeout_s:.0f} s at most).",
-    }
-    prog = st.progress(0.0, text="Running searches …")
-    done: List[str] = []
-    for i, name in enumerate(names):
-        lines = [f"**Running {name}** ({i + 1} of {len(names)}) …"]
-        if name in slow_note:
-            lines.append(slow_note[name])
-        if done:
-            lines.append("Finished: " + " · ".join(done))
-        prog.progress(i / len(names), text="  \n".join(lines))
-        r = results[name] = run_algorithm(name, prob, s, g, record_trace=True)
-        done.append(f"{name} {'✓' if r.found else '✗'} {r.time_ms / 1000:.1f} s")
-    prog.empty()
-    st.session_state.results = results
-    best = next((results[n] for n in ("A*", "UCS", "GBFS", "BFS", "DFS", "IDS")
-                 if n in results and results[n].found), None)
-    frame_view(best.node_path if best else [s, g])
-    if show_simulation:
-        # Show the searches as soon as they finish.  (Not after map clicks:
-        # the map must stay clickable for the next trip.)  One algorithm on
-        # its own opens its node-by-node path; several open the simulation.
-        found = [n for n in names if results[n].found]
-        if len(names) == 1 and found:
-            st.session_state.pending_path_algo = found[0]
-            st.session_state.pending_view = VIEW_PATH
-        else:
-            st.session_state.pending_view = VIEW_SIM
-            st.session_state.sim_autoplay = True
-
-
-def commit_road_edits(edits, message: str) -> None:
-    """Rebuild edits from a clean snapshot and re-run the same algorithms."""
-    global sc
-    before = dict(st.session_state.results)
-    updated = replay_edits(graph, st.session_state.baseline_scenario, edits)
-    updated.night = night
-    sc = updated
-    st.session_state.scenario_obj = updated
-    st.session_state.local_edits = edits
-    st.session_state.scenario_rev += 1
-    st.session_state.results = {}
-    st.session_state.previous_routes = before
-    st.session_state.pending_view = VIEW_MAP
-    if st.session_state.start is not None and st.session_state.goal is not None:
-        names = list(before) or st.session_state.get("algo_choice") or ["UCS", "A*", "GBFS"]
-        run_selected(names)
-    st.session_state.replan_comparison = compare_routes(
-        before, st.session_state.results, sc, cfg.weights, night)
-    st.session_state.flash = message + " Routes recalculated with the new values."
+if chosen_scope != st.session_state.map_scope and chosen_scope != SCOPE_CUSTOM:
+    new_bbox = PRESET_BBOXES[chosen_scope]
+    st.session_state.map_scope = chosen_scope
+    st.session_state.active_bbox = new_bbox
+    new_g, new_idx = get_graph_for_bbox(new_bbox, is_full=(chosen_scope == SCOPE_FULL))
+    st.session_state.stations = create_default_stations(new_g, new_idx)
+    st.session_state.emergencies = []
+    st.session_state.blocked_edges = set()
+    st.session_state.next_emg_num = 1
+    st.session_state.next_st_num = len(st.session_state.stations) + 1
+    st.session_state.selected_emergency_id = None
+    st.session_state.selected_station_id = None
+    invalidate_results(f"Switched Dhaka coverage box to {chosen_scope} ({len(st.session_state.stations)} base stations).")
     st.rerun()
 
-
-# Reset is handled after run_selected exists, so it also recalculates the routes.
-if "reset_before" in st.session_state:
-    before = st.session_state.pop("reset_before")
-    if before and st.session_state.start is not None and st.session_state.goal is not None:
-        run_selected(list(before))
-        st.session_state.previous_routes = before
-        st.session_state.replan_comparison = compare_routes(
-            before, st.session_state.results, sc, cfg.weights, night)
-
-
-def show_html(page: str, height: int) -> None:
-    """Embed a self-contained page with automatic Leaflet container resizing."""
-    auto_resize_script = """
-<script>
-(function() {
-    function fixLeaflet() {
-        for (var key in window) {
-            try {
-                if (window[key] && typeof window[key].invalidateSize === 'function') {
-                    window[key].invalidateSize();
-                }
-            } catch(e) {}
-        }
-    }
-    window.addEventListener('resize', fixLeaflet);
-    window.addEventListener('focus', fixLeaflet);
-    document.addEventListener('visibilitychange', function() {
-        if (!document.hidden) fixLeaflet();
-    });
-    if (window.ResizeObserver) {
-        var ro = new ResizeObserver(function() { fixLeaflet(); });
-        if (document.body) ro.observe(document.body);
-        if (document.documentElement) ro.observe(document.documentElement);
-    }
-    var count = 0;
-    var timer = setInterval(function() {
-        fixLeaflet();
-        count++;
-        if (count > 25) clearInterval(timer);
-    }, 200);
-})();
-</script>
-"""
-    if "</body>" in page:
-        page = page.replace("</body>", auto_resize_script + "</body>", 1)
-    elif "</html>" in page:
-        page = page.replace("</html>", auto_resize_script + "</html>", 1)
-    else:
-        page = page + auto_resize_script
-
-    if hasattr(st, "iframe"):                 # st.components.v1.html is being removed
-        st.iframe(page, height=height)
-    else:
-        components.html(page, height=height, scrolling=False)
-
-
-def node_text(which: str) -> str:
-    n = st.session_state[which]
-    if n is None:
-        return "not set"
-    la, lo = graph.coord(n)
-    picked = st.session_state.get(f"{which}_label")
-    if picked:
-        what = picked.split(" — ")[0] if picked.startswith("📍") else picked
-        return f"{what} ({la:.5f}, {lo:.5f})"
-    road = graph.node_label(n).rsplit(" [", 1)[0]
-    if road.startswith("node "):
-        return f"map point ({la:.5f}, {lo:.5f})"
-    return f"map point at {road} ({la:.5f}, {lo:.5f})"
-
-
-# Read by the map-click callback, which runs before the next script run.
-st.session_state.node_index_obj = node_index
-
-
-def map_click_cb() -> None:
-    """
-    Handle a map click BEFORE the rerun starts, so the new marker is drawn in the
-    same rerun and no click is lost while the app is busy.
-    1st click = start, 2nd = destination, 3rd starts a new trip.
-    """
-    out = st.session_state.get("main_map") or {}
-    click = out.get("last_clicked")
-    if not click:
-        return
-    click_key = (round(click["lat"], 7), round(click["lng"], 7))
-    if click_key == st.session_state.last_click:
-        return
-    st.session_state.last_click = click_key
-    nn, dist_km = st.session_state.node_index_obj.nearest(click["lat"], click["lng"])
-    if nn is None or dist_km > 0.5:
-        st.session_state.map_note = "That click is more than 500 m from any road in this network."
-        return
-    st.session_state.map_note = None
-    had_picks = bool(st.session_state.get("pick_start") or st.session_state.get("pick_goal"))
-    if st.session_state.start is None or st.session_state.goal is not None:
-        set_point("start", nn)
-        st.session_state.goal = None
-        st.session_state.goal_label = ""
-        st.session_state.pick_start = None
-        st.session_state.pick_goal = None
-    else:
-        set_point("goal", nn)
-        st.session_state.pick_goal = None
-    # A finished trip (or stale names in the From/To boxes) needs the whole app
-    # refreshed; a lone start point only needs the map.
-    if st.session_state.goal is not None or had_picks:
-        st.session_state.needs_app_rerun = True
-
-
-st.session_state.setdefault("map_view", VIEW_MAP)
-st.session_state.setdefault("map_note", None)
-map_height = int(st.session_state.get("map_height", 540))
-
-
-@st.fragment
-def map_area() -> None:
-    """
-    The map / simulation panel.  It is a fragment: a map click reruns only this
-    panel, not the sidebar, the place lists or the other tabs, so it stays fast.
-    """
-    if st.session_state.pop("needs_app_rerun", False):
-        st.rerun(scope="app")
-    pending = st.session_state.pop("pending_view", None)
-    if pending:
-        st.session_state.map_view = pending
-    pending_algo = st.session_state.pop("pending_path_algo", None)
-    if pending_algo:
-        st.session_state.path_algo = pending_algo
-
-    top_l, top_r = st.columns([3, 2])
-    with top_l:
-        st.markdown(f"🟢 **Start:** {node_text('start')}  \n"
-                    f"🔴 **Destination:** {node_text('goal')}")
-    with top_r:
-        view = st.radio("View", [VIEW_MAP, VIEW_SIM, VIEW_PATH, VIEW_COVER], key="map_view",
-                        horizontal=True, label_visibility="collapsed")
-
-    found_algos = [name for name in ("A*", "UCS", "GBFS", "BFS", "DFS", "IDS")
-                   if name in st.session_state.results and st.session_state.results[name].found]
-    if len(found_algos) > 1 and view == VIEW_MAP:
-        st.radio("Highlight route on map", ["All algorithms", *found_algos],
-                 horizontal=True, key="focus_map_algo")
-    res_dict = st.session_state.results
-    if res_dict and not any(r.found for r in res_dict.values()):
-        st.error("⛔ **Destination Unreachable:** All search algorithms failed to find an alternative route because roads leading to the destination are closed/blocked. "
-                 "Go to **🛠️ Edit roads** to remove or reduce the blockage so a detour can be found.")
-    if st.session_state.map_note:
-        st.caption("⚠️ " + st.session_state.map_note)
-
-    import folium
-
-    def trip_layer() -> "folium.FeatureGroup":
-        fg = folium.FeatureGroup(name="trip")
-        focus_algo = st.session_state.get("focus_map_algo", "All algorithms")
-
-        # Draw previous route(s) (before road edit)
-        if st.session_state.get("show_previous_route", True):
-            for old_name, old in st.session_state.get("previous_routes", {}).items():
-                if old.found and (focus_algo == "All algorithms" or focus_algo == old_name):
-                    coords = [coord for edge in old.edge_path for coord in edge.geometry]
-                    folium.PolyLine(coords, color="#64748b", weight=6,
-                                    opacity=0.75, dash_array="8 6",
-                                    tooltip=f"⏮️ Previous {old_name} route (before edit)",
-                                    interactive=False).add_to(fg)
-
-        # Draw current active route(s) (after road edit)
-        for name, res in st.session_state.results.items():
-            if res.found:
-                if focus_algo == "All algorithms":
-                    viz.add_route(fg, res.edge_path,
-                                  color=viz.ROUTE_COLORS.get(name, "#333"), weight=5)
-                elif focus_algo == name:
-                    viz.add_route(fg, res.edge_path,
-                                  color=viz.ROUTE_COLORS.get(name, "#2563eb"), weight=7)
-
-        # Draw edited / blocked roads with high visibility hazard styling & markers
-        edited_ids = {eid for edit in st.session_state.local_edits for eid in edit["eids"]}
-        for eid in edited_ids:
-            if eid in graph.edges:
-                edge = graph.edges[eid]
-                attr = sc.get(eid)
-                geom = edge.geometry
-                mid_pt = geom[len(geom) // 2]
-                if attr.closed:
-                    # High-visibility black & red hazard barrier
-                    folium.PolyLine(geom, color="#000000", weight=11, opacity=0.9, interactive=False).add_to(fg)
-                    folium.PolyLine(geom, color="#ef4444", weight=6, opacity=1.0, dash_array="6 6", interactive=False).add_to(fg)
-                    folium.Marker(
-                        mid_pt,
-                        icon=folium.Icon(color="red", icon="ban", prefix="fa"),
-                        tooltip=f"⛔ ROAD CLOSED: {edge.name}",
-                        popup=f"<b>⛔ ROAD CLOSED / BLOCKED</b><br>{edge.name}<br>Length: {edge.length_km*1000:.0f} m",
-                    ).add_to(fg)
-                elif attr.incident:
-                    inc_color = "#0284c7" if attr.incident == "flood" else "#ea580c"
-                    icon_name = "tint" if attr.incident == "flood" else "warning"
-                    folium.PolyLine(geom, color=inc_color, weight=8, opacity=0.9, interactive=False).add_to(fg)
-                    folium.Marker(
-                        mid_pt,
-                        icon=folium.Icon(color="orange" if attr.incident != "flood" else "blue", icon=icon_name, prefix="fa"),
-                        tooltip=f"⚠️ {attr.incident.title()}: {edge.name}",
-                        popup=f"<b>⚠️ {attr.incident.title()}</b><br>{edge.name}",
-                    ).add_to(fg)
-                else:
-                    color = "#b91c1c" if attr.traffic >= 4.0 else "#c225c2"
-                    folium.PolyLine(geom, color=color, weight=7, opacity=0.85, dash_array="4 6", interactive=False).add_to(fg)
-                    folium.Marker(
-                        mid_pt,
-                        icon=folium.Icon(color="darkred" if attr.traffic >= 4.0 else "purple", icon="tachometer", prefix="fa"),
-                        tooltip=f"Edited road: {edge.name} (Traffic: {attr.traffic:.1f}, Cond: {attr.condition:.1f})",
-                    ).add_to(fg)
-
-        if st.session_state.start is not None:
-            folium.Marker(graph.coord(st.session_state.start),
-                          icon=folium.Icon(color="green", icon="play")).add_to(fg)
-        if st.session_state.goal is not None:
-            folium.Marker(graph.coord(st.session_state.goal),
-                          icon=folium.Icon(color="red", icon="flag")).add_to(fg)
-        return fg
-
-    offline = bool(st.session_state.get("offline_tiles", False))
-    results = st.session_state.results
-
-    if view == VIEW_COVER:
-        info = get_coverage(osm_file, simplify, network)
-        e = info["extremes"]
-        covered = [a["name"] for a in info["areas"] if a["status"] == "covered"]
-        thin = [a["name"] for a in info["areas"] if a["status"] == "thin"]
-        none = [a["name"] for a in info["areas"] if a["status"] == "none"]
-        st.markdown(
-            f"**This map spans about {info['width_km']:.0f} km (west–east) × "
-            f"{info['height_km']:.0f} km (south–north)** — {info['n_nodes']:,} road "
-            f"junctions. Northmost: *{e['north']['road']}*; southmost: "
-            f"*{e['south']['road']}*; eastmost: *{e['east']['road']}*; westmost: "
-            f"*{e['west']['road']}*.")
-        cov_key = (osm_file, network, offline, map_height)
-        cached = st.session_state.get("cover_cache")
-        if cached and cached[0] == cov_key:
-            page = cached[1]
-        else:
-            page = map_coverage.build_html(graph, info, offline, height=map_height)
-            st.session_state.cover_cache = (cov_key, page)
-        show_html(page, map_height + 4)
-        st.markdown(
-            "🟢 **Covered:** " + ", ".join(covered) + "\n\n"
-            + ("🟠 **Only a little:** " + ", ".join(thin) + "\n\n" if thin else "")
-            + ("⚪ **Not in this map:** " + ", ".join(none) if none else ""))
-        st.caption("Blue shading = where road junctions exist (darker = more); red dashed "
-                   "box = the extent; red flags = the four extreme junctions. Area centres "
-                   "are approximate positions used only to count nearby junctions within "
-                   f"{map_coverage.RADIUS_KM:g} km, not official boundaries.")
-        return
-
-    if view == VIEW_PATH:
-        found = [n for n in simulation.ALGO_ORDER if n in results and results[n].found]
-        if not found:
-            if results:
-                st.error("⛔ **No route found:** The destination is currently unreachable under current road closure(s).")
-                st.info("💡 **Why this happened:** The road edit or closure completely blocked the only connected path to the destination. "
-                        "Go to **🛠️ Edit roads** and click **Remove** on the closure or edit fewer segments to allow an alternative detour.")
-                for name, res in results.items():
-                    st.caption(f"• **{name}**: ⚠️ {res.status.value} ({res.nodes_expanded:,} nodes explored)")
+if chosen_scope == SCOPE_CUSTOM:
+    st.session_state.map_scope = SCOPE_CUSTOM
+    cur_s, cur_w, cur_n, cur_e = st.session_state.active_bbox
+    with st.sidebar.expander("📐 Adjust 4-Side Dhaka Box", expanded=True):
+        s_lat = st.slider("⬇ South Lat (°N)", 23.670, 23.820, float(round(cur_s, 3)), 0.005)
+        n_lat = st.slider("⬆ North Lat (°N)", 23.700, 23.855, float(round(max(cur_n, s_lat + 0.015), 3)), 0.005)
+        w_lon = st.slider("⬅ West Lon (°E)", 90.290, 90.450, float(round(cur_w, 3)), 0.005)
+        e_lon = st.slider("➡ East Lon (°E)", 90.330, 90.495, float(round(max(cur_e, w_lon + 0.015), 3)), 0.005)
+        if st.button("Apply Custom Box", type="primary", use_container_width=True):
+            if n_lat - s_lat < 0.01 or e_lon - w_lon < 0.01:
+                st.warning("Box is too small; keep at least 0.01° span.")
             else:
-                st.info("Run an algorithm that finds a path; its route will be listed "
-                        "here node by node.")
-            return
-        if st.session_state.get("path_algo") not in found:
-            st.session_state.path_algo = found[-1]          # A* if it was run
-        algo = st.radio("Path of", found, key="path_algo", horizontal=True,
-                        label_visibility="collapsed")
-        res = results[algo]
-        pv_key = (algo, id(res), offline, map_height)
-        cached = st.session_state.get("path_cache")
-        if cached and cached[0] == pv_key:
-            page = cached[1]
-        else:
-            page = path_view.build_html(
-                graph, res, algo, get_node_names(osm_file, simplify, network),
-                offline, height=map_height)
-            st.session_state.path_cache = (pv_key, page)
-        show_html(page, map_height + 4)
-        return
-
-    if view == VIEW_SIM:
-        if not results or st.session_state.start is None or st.session_state.goal is None:
-            st.info("Choose a start and destination and run some algorithms; they "
-                    "will explore the map here together.")
-        else:
-            autoplay = st.session_state.pop("sim_autoplay", False)
-            sim_key = (tuple((n, id(r)) for n, r in results.items()), offline, map_height)
-            cached = st.session_state.get("sim_cache")
-            if cached and cached[0] == sim_key:
-                page = cached[1]
-            else:
-                with st.spinner("Preparing the simulation …"):
-                    page = simulation.build_html(graph, results, st.session_state.start,
-                                                 st.session_state.goal, offline,
-                                                 map_height=map_height)
-                st.session_state.sim_cache = (sim_key, page)
-            if page:
-                if autoplay:
-                    page = page.replace("var AUTOPLAY = false;", "var AUTOPLAY = true;", 1)
-                show_html(page, simulation.page_height(len(results), map_height))
-            else:
-                st.info("Nothing to replay (start equals destination).")
-            if st.toggle("Offline replay (plain chart, one algorithm, no internet needed)",
-                         value=False):
-                a1, a2 = st.columns([1, 2])
-                with a1:
-                    anim_algo = st.selectbox("Algorithm to replay", list(results))
-                with a2:
-                    frame_ms = st.slider("Speed (ms per frame; lower is faster)",
-                                         20, 600, 120, 20)
-                res = results[anim_algo]
-                replay_key = (anim_algo, frame_ms, id(res))
-                cached = st.session_state.get("replay")
-                if cached and cached[0] == replay_key:
-                    fig = cached[1]
-                else:
-                    fig = viz.expansion_animation(graph, res, frame_ms=frame_ms)
-                    st.session_state.replay = (replay_key, fig)
-                if fig is not None:
-                    st.plotly_chart(fig, width="stretch")
-        return
-
-    base = load_base_map(get_base_map_blob(
-        graph, sc, osm_file, network, scenario_name,
-        st.session_state.scenario_rev, offline, *map_style_args,
-        simplify=simplify, _session_id=st.session_state.map_session_id))
-    view_pos = st.session_state.view
-    use_interactive = st.session_state.get("interactive_click_mode", False)
-    trip = trip_layer()
-    if use_interactive:
-        try:
-            from streamlit_folium import st_folium
-            st_folium(base, key="main_map", height=map_height, use_container_width=True,
-                      feature_group_to_add=trip,
-                      center=view_pos[0] if view_pos else None,
-                      zoom=view_pos[1] if view_pos else None,
-                      returned_objects=["last_clicked"], on_change=map_click_cb)
-        except Exception:
-            trip.add_to(base)
-            show_html(base.get_root().render(), map_height + 4)
-    else:
-        trip.add_to(base)
-        show_html(base.get_root().render(), map_height + 4)
-
-    if st.button("Prepare map for download (HTML)"):
-        full = viz.base_map(graph, offline=offline,
-                            zoom=13 if network == REGION else 12)
-        viz.add_roads(full, graph, sc, max_edges=9000,
-                      include_minor=(network == REGION),
-                      weights=map_style_args[1] if map_style_args[0] == COLOR_COST else None,
-                      night=night)
-        trip_layer().add_to(full)
-        viz.add_legend(full, cost_mode=map_style_args[0] == COLOR_COST)
-        st.download_button("⬇ Download route_map.html",
-                           full.get_root().render().encode("utf-8"),
-                           file_name="route_map.html", mime="text/html")
-
-
-# =========================================================================== #
-# TAB: MAP & RUN
-# =========================================================================== #
-with tab_map:
-    left, right = st.columns([2.6, 1])
-
-    with right:
-        # A map click or swap clears the boxes so they never show a stale choice.
-        for key in st.session_state.pop("clear_picks", ()):
-            st.session_state[key] = None
-        if network == REGION:
-            search_options = list(places)
-        else:
-            search_options = list(named_places)
-            for p in (st.session_state.get("start_label"), st.session_state.get("goal_label")):
-                if p and p in places and p not in named_places:
-                    search_options.append(p)
-
-        st.selectbox("From (start)", search_options, index=None, key="pick_start",
-                     placeholder="Type to search, e.g. Dhaka University",
-                     on_change=pick_start_cb)
-        st.selectbox("To (destination)", search_options, index=None, key="pick_goal",
-                     placeholder="Type to search, e.g. Motijheel",
-                     on_change=pick_goal_cb)
-        st.caption("Select your start and destination above from 4,000+ named places & roads. "
-                   "Turn on 'Interactive map clicks' below if you want to click on the map.")
-
-        rc1, rc2 = st.columns(2)
-        with rc1:
-            run_clicked = st.button("▶ Run", type="primary", width="stretch",
-                                    help="Run the algorithms selected below")
-        with rc2:
-            all_clicked = st.button("⚖ All six", width="stretch",
-                                    help="Run all six algorithms")
-        algo_choice = st.multiselect("Algorithms", list(ALGORITHMS.keys()),
-                                     default=["UCS", "A*", "GBFS"], key="algo_choice")
-        auto_on = st.checkbox("Auto-run", value=True,
-                              help="Run the selected algorithms as soon as both points are set.")
-
-        pending_auto = st.session_state.pop("auto_run", False)
-        pending_change = st.session_state.get("pending_replan")
-        if pending_change and pending_change["trip"] != (
-                osm_file, network, st.session_state.start, st.session_state.goal):
-            st.session_state.pop("pending_replan", None)
-            pending_change = None
-        names_to_run = None
-        if run_clicked:
-            names_to_run = algo_choice or list(ALGORITHMS.keys())
-        elif all_clicked:
-            names_to_run = list(ALGORITHMS.keys())
-        elif (pending_auto and auto_on and st.session_state.start is not None
-              and st.session_state.goal is not None):
-            if st.session_state.start == st.session_state.goal:
-                st.info("Start and destination are the same place.")
-            else:
-                names_to_run = (list(pending_change["before"])
-                                if pending_change and pending_change["before"]
-                                else algo_choice or list(ALGORITHMS.keys()))
-        if names_to_run:
-            run_selected(names_to_run, show_simulation=run_clicked or all_clicked)
-            if pending_change:
-                before = pending_change["before"]
-                st.session_state.previous_routes = before
-                st.session_state.replan_comparison = compare_routes(
-                    before, st.session_state.results, sc, cfg.weights, night)
-                st.session_state.pop("pending_replan", None)
-
-        c1, c2 = st.columns(2)
-        with c1:
-            if st.button("⇄ Swap", width="stretch",
-                         disabled=st.session_state.start is None
-                         and st.session_state.goal is None):
-                st.session_state.start, st.session_state.goal = (
-                    st.session_state.goal, st.session_state.start)
-                st.session_state.start_label, st.session_state.goal_label = (
-                    st.session_state.get("goal_label"), st.session_state.get("start_label"))
-                st.session_state.results = {}
-                st.session_state.auto_run = True
-                st.session_state.clear_picks = ["pick_start", "pick_goal"]
-                st.session_state.replan_comparison = []
-                st.session_state.previous_routes = {}
-                st.session_state.edit_reference = None
-                st.rerun()
-        with c2:
-            if st.button("🔄 Reset", width="stretch"):
-                st.session_state.start = st.session_state.goal = None
-                st.session_state.start_label = st.session_state.goal_label = ""
-                st.session_state.results = {}
-                st.session_state.view = None
-                st.session_state.map_view = VIEW_MAP
-                st.session_state.replan_comparison = []
-                st.session_state.previous_routes = {}
-                st.session_state.edit_reference = None
-                st.session_state.clear_picks = ["pick_start", "pick_goal"]
+                cb = (round(s_lat, 4), round(w_lon, 4), round(n_lat, 4), round(e_lon, 4))
+                st.session_state.active_bbox = cb
+                new_g, new_idx = get_graph_for_bbox(cb, is_full=False)
+                st.session_state.stations = create_default_stations(new_g, new_idx)
+                st.session_state.emergencies = []
+                st.session_state.blocked_edges = set()
+                st.session_state.next_emg_num = 1
+                st.session_state.next_st_num = len(st.session_state.stations) + 1
+                invalidate_results(
+                    f"Applied custom Dhaka box: {new_g.num_nodes():,} nodes, {len(st.session_state.stations)} stations."
+                )
                 st.rerun()
 
-        if st.session_state.results:
-            st.markdown("**Results**")
-            for name, r in st.session_state.results.items():
-                st.caption(f"{name}: " + (f"✅ {r.distance_km:.2f} km, cost "
-                                         f"{r.weighted_cost:.2f}, {r.nodes_expanded:,} "
-                                         f"expanded, {r.time_ms:.1f} ms"
-                                         if r.found else f"⚠️ {r.status.value} "
-                                         f"({r.nodes_expanded:,} expanded)"))
-        st.toggle("Offline map (no tiles)", key="offline_tiles",
-                  help="Draw roads without downloading map tiles.")
-        st.toggle("Interactive map clicks (experimental)", key="interactive_click_mode",
-                  help="Uses streamlit-folium for map clicking. Keep off if your browser or network has trouble loading the custom component.")
+st.sidebar.caption(
+    f"**Active Box Graph:** {graph.num_nodes():,} nodes · {graph.num_edges():,} edges · "
+    f"**{len(st.session_state.stations)}** base stations"
+)
 
-    with left:
-        map_area()
+# 1. Solver Execution Controls
+st.sidebar.subheader("1. CSP Solvers")
+if st.sidebar.button("✂️ Run AC-3 Preprocessing", use_container_width=True):
+    if _ensure_preprocessed():
+        p = st.session_state.prep_result
+        st.session_state.flash_msg = (
+            f"AC-3 complete: {p.values_removed} values pruned ({p.reduction_pct:.1f}% reduction, "
+            f"{p.arcs_processed} arcs) in {p.elapsed_ms:.2f} ms."
+        )
 
+c1, c2 = st.sidebar.columns(2)
+if c1.button("Backtracking", use_container_width=True):
+    _run_single_solver("Backtracking")
+if c2.button("Backjumping", use_container_width=True):
+    _run_single_solver("Backjumping (CBJ)")
 
-# =========================================================================== #
-# TAB: COMPARE
-# =========================================================================== #
-with tab_compare:
-    st.subheader("Comparison table")
-    if not st.session_state.results:
-        st.info("Run some algorithms on the Map & Run tab first.")
+if st.sidebar.button("Local Search (Min-Conflicts)", use_container_width=True):
+    _run_single_solver("Local Search (Min-Conflicts)")
+
+if st.sidebar.button("▶ Run All & Compare", type="primary", use_container_width=True):
+    _run_compare_all()
+
+c3, c4 = st.sidebar.columns(2)
+if c3.button("Clear Results", use_container_width=True):
+    invalidate_results("Cleared preprocessing and solver results.")
+if c4.button("Reset Scenario", use_container_width=True):
+    st.session_state.stations = create_default_stations(graph, node_index)
+    st.session_state.emergencies = []
+    st.session_state.blocked_edges = set()
+    st.session_state.next_emg_num = 1
+    st.session_state.next_st_num = len(st.session_state.stations) + 1
+    st.session_state.selected_emergency_id = None
+    st.session_state.selected_station_id = None
+    st.session_state.relocating_target = None
+    invalidate_results("Scenario reset to default base stations.")
+
+# 2. Demo & Random Scenarios (Convenience)
+st.sidebar.divider()
+st.sidebar.subheader("2. Demo / Random Scenarios")
+demo_choice = st.sidebar.selectbox("Preset Scenario", DEMO_SCENARIO_NAMES, label_visibility="collapsed")
+if st.sidebar.button("Load Demo Scenario", use_container_width=True):
+    sts, emgs, blk, desc = load_demo_scenario(demo_choice, graph, node_index)
+    st.session_state.stations = sts
+    st.session_state.emergencies = emgs
+    st.session_state.blocked_edges = blk
+    st.session_state.next_emg_num = len(emgs) + 1
+    st.session_state.next_st_num = len(sts) + 1
+    st.session_state.selected_emergency_id = emgs[0].emergency_id if emgs else None
+    st.session_state.selected_station_id = None
+    st.session_state.relocating_target = None
+    invalidate_results(f"Loaded demo: {desc}")
+
+with st.sidebar.expander("🎲 Generate Random Emergencies", expanded=False):
+    rand_count = st.slider("Number of emergencies", 1, 6, 3)
+    rand_seed = st.number_input("Random seed", 0, 99999, 42)
+    if st.button("Generate Random", use_container_width=True):
+        emgs = generate_random_scenario(
+            graph, node_index, st.session_state.stations, num_emergencies=int(rand_count), seed=int(rand_seed)
+        )
+        st.session_state.emergencies = emgs
+        st.session_state.next_emg_num = len(emgs) + 1
+        st.session_state.selected_emergency_id = emgs[0].emergency_id if emgs else None
+        invalidate_results(f"Generated {len(emgs)} simultaneous random emergencies (seed={rand_seed}).")
+
+# 3. Routing & Solver Settings
+st.sidebar.divider()
+st.sidebar.subheader("3. Routing & Search Settings")
+new_speed = st.sidebar.slider("Emergency vehicle speed (km/h)", 15.0, 60.0, float(st.session_state.speed_kmh), 5.0)
+if abs(new_speed - st.session_state.speed_kmh) > 1e-6:
+    st.session_state.speed_kmh = new_speed
+    invalidate_results(f"Vehicle speed changed to {new_speed:.0f} km/h. Results invalidated.")
+
+new_mrv = st.sidebar.checkbox("Use MRV ordering (Backtracking & CBJ)", value=st.session_state.use_mrv)
+if new_mrv != st.session_state.use_mrv:
+    st.session_state.use_mrv = new_mrv
+    invalidate_results("Variable ordering changed. Results invalidated.")
+
+with st.sidebar.expander("Map Display & Local Search Options", expanded=True):
+    st.session_state.show_coverage_box = st.checkbox("Show Dhaka coverage box border", value=st.session_state.show_coverage_box)
+    st.session_state.show_nodes = st.checkbox("Show all graph nodes (blue dots)", value=st.session_state.show_nodes)
+    st.session_state.show_station_names = st.checkbox("Show station names on map", value=st.session_state.show_station_names)
+    st.session_state.show_roads = st.checkbox("Show road network overlay", value=st.session_state.show_roads)
+    st.session_state.offline_map = st.checkbox("Offline map mode (no tiles)", value=st.session_state.offline_map)
+    st.session_state.ls_max_iter = st.number_input("Max LS iterations", 50, 10000, int(st.session_state.ls_max_iter), 50)
+    st.session_state.ls_restarts = st.number_input("Max LS restarts", 0, 50, int(st.session_state.ls_restarts), 1)
+    st.session_state.ls_seed = st.number_input("LS random seed", 0, 99999, int(st.session_state.ls_seed), 1)
+
+# --------------------------------------------------------------------------- #
+# Main Header, Top Dhaka Coverage Box Summary Banner & Cursor Mode Toolbar
+# --------------------------------------------------------------------------- #
+st.title("Emergency Resource Allocation & Routing Simulation (CSP)")
+
+bbox_info = config.describe_bbox(st.session_state.active_bbox)
+st.markdown(
+    f"""
+    <div style="background:#1e293b; border:1.5px solid #3b82f6; border-left:5px solid #38bdf8; border-radius:10px; padding:12px 16px; margin-bottom:12px; color:#f8fafc;">
+      <div style="font-size:14px; color:#f8fafc; line-height:1.6;">
+        <span style="color:#f8fafc; font-weight:700;">📦 Active Dhaka Map Coverage Box:</span>
+        <span style="color:#38bdf8; font-weight:800;"> {st.session_state.map_scope}</span>
+        <span style="color:#cbd5e1;"> &nbsp;·&nbsp; Span: </span>
+        <span style="color:#ffffff; font-weight:700;">{bbox_info['width_km']} km (W→E) × {bbox_info['height_km']} km (S→N)</span>
+        <span style="color:#cbd5e1;"> (≈ {bbox_info['area_km2']} km²) &nbsp;·&nbsp; </span>
+        <span style="background:#0f172a; color:#38bdf8; padding:2px 8px; border-radius:6px; font-weight:700;">{graph.num_nodes():,} Nodes</span>
+        <span style="background:#0f172a; color:#a7f3d0; padding:2px 8px; border-radius:6px; font-weight:700; margin-left:4px;">{graph.num_edges():,} Roads</span>
+        <span style="background:#0f172a; color:#fde68a; padding:2px 8px; border-radius:6px; font-weight:700; margin-left:4px;">{len(st.session_state.stations)} Base Stations</span>
+      </div>
+      <div style="display:flex; flex-wrap:wrap; gap:20px; margin-top:8px; font-size:13.5px; color:#f1f5f9;">
+        <span style="color:#f1f5f9;">
+          ⬇ <b style="color:#93c5fd;">South → ⬆ North:</b>
+          <b style="color:#ffffff;">{bbox_info['south_area']}</b>
+          <span style="background:#0f172a; color:#38bdf8; padding:1px 6px; border-radius:4px; font-family:monospace;">{bbox_info['min_lat']:.4f}°N</span>
+          &nbsp;➔&nbsp;
+          <b style="color:#ffffff;">{bbox_info['north_area']}</b>
+          <span style="background:#0f172a; color:#38bdf8; padding:1px 6px; border-radius:4px; font-family:monospace;">{bbox_info['max_lat']:.4f}°N</span>
+        </span>
+        <span style="color:#f1f5f9;">
+          ⬅ <b style="color:#93c5fd;">West → ➡ East:</b>
+          <b style="color:#ffffff;">{bbox_info['west_area']}</b>
+          <span style="background:#0f172a; color:#38bdf8; padding:1px 6px; border-radius:4px; font-family:monospace;">{bbox_info['min_lon']:.4f}°E</span>
+          &nbsp;➔&nbsp;
+          <b style="color:#ffffff;">{bbox_info['east_area']}</b>
+          <span style="background:#0f172a; color:#38bdf8; padding:1px 6px; border-radius:4px; font-family:monospace;">{bbox_info['max_lon']:.4f}°E</span>
+        </span>
+      </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+if st.session_state.flash_msg:
+    st.info(st.session_state.flash_msg)
+
+# Separate interaction modes to prevent accidental clicks
+mode_col, sub_col = st.columns([3, 2])
+with mode_col:
+    cursor_mode = st.radio(
+        "Map Cursor Mode",
+        [
+            "🚨 Place Emergency",
+            "🏥 Place Station",
+            "🚫 Block / Unblock Road",
+            "🔍 Inspect / Select Entity",
+        ],
+        horizontal=True,
+    )
+with sub_col:
+    if cursor_mode == "🚨 Place Emergency":
+        emg_type_to_place = st.selectbox(
+            "Emergency Type to Place (click map)",
+            list(config.EMERGENCY_TYPE_CONFIG.keys()),
+            format_func=lambda k: f"{config.EMERGENCY_TYPE_CONFIG[k]['icon']} {k}",
+        )
+        st_type_to_place = "Hospital"
+    elif cursor_mode == "🏥 Place Station":
+        st_type_to_place = st.selectbox(
+            "Station Type to Place (click map)",
+            list(config.STATION_TYPE_CONFIG.keys()),
+            format_func=lambda k: f"{config.STATION_TYPE_CONFIG[k]['icon']} {k}",
+        )
+        emg_type_to_place = "Fire"
+    elif cursor_mode == "🚫 Block / Unblock Road":
+        st.caption("Click directly on any road segment to toggle Blocked (red dashed) / Open.")
+        emg_type_to_place, st_type_to_place = "Fire", "Hospital"
     else:
-        results = st.session_state.results
-        ucs = results.get("UCS")
-        ucs_cost = ucs.weighted_cost if (ucs and ucs.found) else None
+        st.caption("Click near any emergency or station marker on the map to select and edit it.")
+        emg_type_to_place, st_type_to_place = "Fire", "Hospital"
+
+if st.session_state.relocating_target is not None:
+    kind, tid = st.session_state.relocating_target
+    rc1, rc2 = st.columns([4, 1])
+    rc1.warning(f"📍 Relocating **{kind} {tid}** — click anywhere on the map to move it there.")
+    if rc2.button("Cancel Relocate"):
+        st.session_state.relocating_target = None
+        st.rerun()
+
+# Legend bar (100% explicit inline styles for crisp Dark & Light Mode visibility)
+st.markdown(
+    f"""
+    <div style="display:flex; flex-wrap:wrap; gap:12px; align-items:center; background:#1e293b; border:1px solid #334155; border-radius:10px; padding:9px 14px; font-size:13px; margin-bottom:10px;">
+      <span style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid #334155; padding:4px 10px; border-radius:6px; color:#f8fafc; font-weight:700;">
+        <span style="width:11px; height:11px; border-radius:50%; background:#38bdf8; border:1.5px solid #2563eb; display:inline-block;"></span>
+        <span style="color:#f8fafc;">Graph Nodes ({graph.num_nodes():,})</span>
+      </span>
+      <span style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid #334155; padding:4px 10px; border-radius:6px; color:#f8fafc; font-weight:700;">
+        <span style="width:12px; height:12px; border-radius:3px; background:#2ca02c; display:inline-block;"></span>
+        <span style="color:#86efac;">🚑 Ambulance</span>
+      </span>
+      <span style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid #334155; padding:4px 10px; border-radius:6px; color:#f8fafc; font-weight:700;">
+        <span style="width:12px; height:12px; border-radius:3px; background:#1f77b4; display:inline-block;"></span>
+        <span style="color:#93c5fd;">🚓 Police Car</span>
+      </span>
+      <span style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid #334155; padding:4px 10px; border-radius:6px; color:#f8fafc; font-weight:700;">
+        <span style="width:12px; height:12px; border-radius:3px; background:#d62728; display:inline-block;"></span>
+        <span style="color:#fca5a5;">🚒 Fire Brigade</span>
+      </span>
+      <span style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid #334155; padding:4px 10px; border-radius:6px; color:#f8fafc; font-weight:700;">
+        <span style="width:12px; height:12px; border-radius:3px; background:#ff7f0e; display:inline-block;"></span>
+        <span style="color:#fdba74;">🛟 Rescue Team</span>
+      </span>
+      <span style="display:inline-flex; align-items:center; gap:6px; background:#0f172a; border:1px solid #334155; padding:4px 10px; border-radius:6px; color:#f8fafc; font-weight:700;">
+        <span style="width:14px; height:4px; background:#dc2626; border-top:2px dashed #ffffff; display:inline-block;"></span>
+        <span style="color:#fda4af;">🚫 Blocked Road</span>
+      </span>
+      <span style="margin-left:auto; color:#e2e8f0; font-weight:600; background:#0f172a; padding:4px 10px; border-radius:6px; border:1px solid #334155;">
+        Emergencies: <b style="color:#f87171;">{len(st.session_state.emergencies)}</b> &nbsp;·&nbsp;
+        Stations: <b style="color:#4ade80;">{len(st.session_state.stations)}</b> &nbsp;·&nbsp;
+        Blocked Edges: <b style="color:#fbbf24;">{len(st.session_state.blocked_edges)}</b>
+      </span>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# --------------------------------------------------------------------------- #
+# Map Area + Right-Side Entity Editor
+# --------------------------------------------------------------------------- #
+active_result: Optional[SolverResult] = None
+if st.session_state.active_solver_view and st.session_state.active_solver_view in st.session_state.solver_results:
+    active_result = st.session_state.solver_results[st.session_state.active_solver_view]
+
+active_allocs = active_result.allocations if (active_result and active_result.status == SolverStatus.SOLVED) else None
+active_rem_caps = (
+    active_result.validation.remaining_capacities
+    if (active_result and active_result.validation and active_result.status == SolverStatus.SOLVED)
+    else None
+)
+
+map_col, editor_col = st.columns([3.2, 1.3], gap="medium")
+
+with map_col:
+    view_tab_map, view_tab_sim = st.tabs(["🗺️ Interactive Map (Manual Edit & Routes)", "▶️ Simultaneous Dispatch Simulation"])
+
+    with view_tab_map:
+        fmap = viz.build_interactive_map(
+            graph=graph,
+            stations=st.session_state.stations,
+            emergencies=st.session_state.emergencies,
+            blocked_edges=st.session_state.blocked_edges,
+            allocations=active_allocs,
+            remaining_capacities=active_rem_caps,
+            selected_emergency_id=st.session_state.selected_emergency_id,
+            selected_station_id=st.session_state.selected_station_id,
+            active_bbox=st.session_state.active_bbox,
+            show_coverage_box=st.session_state.show_coverage_box,
+            offline=st.session_state.offline_map,
+            show_road_network=st.session_state.show_roads,
+            show_graph_nodes=st.session_state.show_nodes,
+            show_station_names=st.session_state.show_station_names,
+        )
+        map_out = st_folium(fmap, width=None, height=540, key="main_csp_map", returned_objects=["last_clicked"])
+
+        # Handle map cursor click
+        click = (map_out or {}).get("last_clicked")
+        if click:
+            ckey = (round(click["lat"], 6), round(click["lng"], 6))
+            if ckey != st.session_state.last_click:
+                st.session_state.last_click = ckey
+                lat, lon = click["lat"], click["lng"]
+
+                # Relocate takes precedence if active
+                if st.session_state.relocating_target is not None:
+                    kind, tid = st.session_state.relocating_target
+                    nn, d_km = node_index.nearest(lat, lon)
+                    if nn is not None and d_km <= 0.5:
+                        if kind == "emergency":
+                            for em in st.session_state.emergencies:
+                                if em.emergency_id == tid:
+                                    em.node_id = nn
+                                    break
+                        else:
+                            for st_obj in st.session_state.stations:
+                                if st_obj.station_id == tid:
+                                    st_obj.node_id = nn
+                                    break
+                        st.session_state.relocating_target = None
+                        invalidate_results(f"Relocated {kind} {tid} to node {nn}.")
+                        st.rerun()
+
+                elif cursor_mode == "🚨 Place Emergency":
+                    nn, d_km = node_index.nearest(lat, lon)
+                    if nn is not None and d_km <= 0.5:
+                        cfg = config.EMERGENCY_TYPE_CONFIG[emg_type_to_place]
+                        eid = f"E{st.session_state.next_emg_num}"
+                        st.session_state.next_emg_num += 1
+                        road = graph.node_label(nn).rsplit(" [", 1)[0]
+                        new_emg = Emergency(
+                            emergency_id=eid,
+                            name=f"{emg_type_to_place} @ {road[:20]}",
+                            node_id=nn,
+                            emergency_type=emg_type_to_place,
+                            requirements=dict(cfg["default_requirements"]),
+                            max_time_min=float(cfg["default_max_time_min"]),
+                            max_budget=float(cfg["default_max_budget"]),
+                        )
+                        st.session_state.emergencies.append(new_emg)
+                        st.session_state.selected_emergency_id = eid
+                        st.session_state.selected_station_id = None
+                        invalidate_results(f"Placed {emg_type_to_place} ({eid}) at {road}.")
+                        st.rerun()
+
+                elif cursor_mode == "🏥 Place Station":
+                    nn, d_km = node_index.nearest(lat, lon)
+                    if nn is not None and d_km <= 0.5:
+                        scfg = config.STATION_TYPE_CONFIG[st_type_to_place]
+                        prefix = {"Hospital": "H", "Police Station": "P", "Fire Service Center": "FS"}[st_type_to_place]
+                        sid = f"{prefix}{st.session_state.next_st_num}"
+                        st.session_state.next_st_num += 1
+                        road = graph.node_label(nn).rsplit(" [", 1)[0]
+                        new_st = Station(
+                            station_id=sid,
+                            name=f"{st_type_to_place} ({road[:16]})",
+                            node_id=nn,
+                            station_type=st_type_to_place,
+                            capacities=dict(scfg["default_capacities"]),
+                            base_cost=dict(scfg["default_base_cost"]),
+                            cost_per_km=dict(scfg["default_cost_per_km"]),
+                        )
+                        st.session_state.stations.append(new_st)
+                        st.session_state.selected_station_id = sid
+                        st.session_state.selected_emergency_id = None
+                        invalidate_results(f"Placed {st_type_to_place} ({sid}) at {road}.")
+                        st.rerun()
+
+                elif cursor_mode == "🚫 Block / Unblock Road":
+                    edge, d_km = find_nearest_edge(graph, lat, lon, max_dist_km=0.2)
+                    if edge is not None:
+                        eids = paired_edge_ids(graph, edge.eid)
+                        if any(x in st.session_state.blocked_edges for x in eids):
+                            for x in eids:
+                                st.session_state.blocked_edges.discard(x)
+                            invalidate_results(f"Unblocked road: {edge.name}.")
+                        else:
+                            for x in eids:
+                                st.session_state.blocked_edges.add(x)
+                            invalidate_results(f"Blocked road: {edge.name} ({len(eids)} directed edges).")
+                        st.rerun()
+
+                else:
+                    # Inspect / Select nearest emergency or station within 300m
+                    from graph_data import haversine_km
+                    best_kind, best_id, best_d = None, None, 0.35
+                    for em in st.session_state.emergencies:
+                        d = haversine_km(graph.coord(em.node_id), (lat, lon))
+                        if d < best_d:
+                            best_kind, best_id, best_d = "emergency", em.emergency_id, d
+                    for st_obj in st.session_state.stations:
+                        d = haversine_km(graph.coord(st_obj.node_id), (lat, lon))
+                        if d < best_d:
+                            best_kind, best_id, best_d = "station", st_obj.station_id, d
+                    if best_kind == "emergency":
+                        st.session_state.selected_emergency_id = best_id
+                        st.session_state.selected_station_id = None
+                        st.rerun()
+                    elif best_kind == "station":
+                        st.session_state.selected_station_id = best_id
+                        st.session_state.selected_emergency_id = None
+                        st.rerun()
+
+    with view_tab_sim:
+        if active_allocs:
+            st.caption(
+                f"Animating **{st.session_state.active_solver_view}** solution — "
+                f"{len(active_allocs)} emergency vehicles dispatched simultaneously. "
+                "(Animation speed does not affect solver timing or travel times.)"
+            )
+            sim_html = build_dispatch_animation_html(
+                graph=graph,
+                stations=st.session_state.stations,
+                emergencies=st.session_state.emergencies,
+                blocked_edges=st.session_state.blocked_edges,
+                allocations=active_allocs,
+                active_bbox=st.session_state.active_bbox,
+                map_height=480,
+            )
+            if sim_html:
+                if hasattr(st, "iframe"):
+                    st.iframe(sim_html, height=560)
+                else:
+                    components.html(sim_html, height=560, scrolling=False)
+        else:
+            st.info("Run any CSP solver (or 'Run All & Compare') to obtain a valid allocation, then start the simultaneous dispatch animation here.")
+
+# --------------------------------------------------------------------------- #
+# Right Column: Manual Emergency / Station / Blocked Road Inspector & Editor
+# --------------------------------------------------------------------------- #
+with editor_col:
+    ed_tab_emg, ed_tab_st, ed_tab_blk = st.tabs(["🚨 Emergencies", "🏥 Stations", "🚫 Roads"])
+
+    with ed_tab_emg:
+        if not st.session_state.emergencies:
+            st.caption("No active emergencies. Select **Place Emergency** above and click on the map.")
+        else:
+            emg_ids = [e.emergency_id for e in st.session_state.emergencies]
+            emg_labels = {
+                e.emergency_id: f"{config.EMERGENCY_TYPE_CONFIG[e.emergency_type]['icon']} {e.emergency_id}: {e.name}"
+                for e in st.session_state.emergencies
+            }
+            default_idx = (
+                emg_ids.index(st.session_state.selected_emergency_id)
+                if st.session_state.selected_emergency_id in emg_ids
+                else 0
+            )
+            sel_eid = st.selectbox(
+                "Select Emergency to Edit",
+                emg_ids,
+                index=default_idx,
+                format_func=lambda eid, m=emg_labels: m.get(eid, str(eid)),
+            )
+            st.session_state.selected_emergency_id = sel_eid
+            emg = next(e for e in st.session_state.emergencies if e.emergency_id == sel_eid)
+
+            new_name = st.text_input("Name", value=emg.name, key=f"emg_name_{sel_eid}")
+            new_time = st.number_input("Max Response Time (min)", 1.0, 60.0, float(emg.max_time_min), 1.0, key=f"emg_t_{sel_eid}")
+            new_budget = st.number_input("Max Total Budget", 200.0, 50000.0, float(emg.max_budget), 200.0, key=f"emg_b_{sel_eid}")
+
+            st.caption("Required Resources:")
+            new_reqs: Dict[str, int] = {}
+            rcols = st.columns(2)
+            for idx_r, rtype in enumerate(config.RESOURCE_TYPES):
+                cur_q = int(emg.requirements.get(rtype, 0))
+                val = rcols[idx_r % 2].number_input(
+                    f"{config.RESOURCE_ICONS[rtype]} {rtype}",
+                    min_value=0, max_value=10, value=cur_q, step=1,
+                    key=f"emg_req_{sel_eid}_{rtype}",
+                )
+                if val > 0:
+                    new_reqs[rtype] = int(val)
+
+            b1, b2, b3 = st.columns(3)
+            if b1.button("💾 Save", key=f"save_emg_{sel_eid}", use_container_width=True):
+                emg.name = new_name
+                emg.max_time_min = float(new_time)
+                emg.max_budget = float(new_budget)
+                emg.requirements = new_reqs
+                invalidate_results(f"Updated {sel_eid}. Results invalidated.")
+                st.rerun()
+            if b2.button("📍 Move", key=f"move_emg_{sel_eid}", use_container_width=True):
+                st.session_state.relocating_target = ("emergency", sel_eid)
+                st.rerun()
+            if b3.button("🗑️ Del", key=f"del_emg_{sel_eid}", use_container_width=True):
+                st.session_state.emergencies = [e for e in st.session_state.emergencies if e.emergency_id != sel_eid]
+                st.session_state.selected_emergency_id = None
+                invalidate_results(f"Removed emergency {sel_eid}.")
+                st.rerun()
+
+            if st.button("Clear All Emergencies", use_container_width=True):
+                st.session_state.emergencies = []
+                st.session_state.selected_emergency_id = None
+                invalidate_results("Cleared all emergencies.")
+                st.rerun()
+
+    with ed_tab_st:
+        if not st.session_state.stations:
+            st.caption("No stations. Use **Place Station** mode to add one.")
+        else:
+            with st.expander(f"📍 All {len(st.session_state.stations)} Stations Directory", expanded=False):
+                dir_rows = []
+                for s in st.session_state.stations:
+                    caps_txt = ", ".join(f"{r}: {c}" for r, c in s.capacities.items())
+                    dir_rows.append({
+                        "ID": s.station_id,
+                        "Station": s.name,
+                        "Resources": caps_txt,
+                    })
+                st.dataframe(pd.DataFrame(dir_rows), use_container_width=True, hide_index=True, height=220)
+
+            st_ids = [s.station_id for s in st.session_state.stations]
+            st_labels = {
+                s.station_id: f"{config.STATION_TYPE_CONFIG[s.station_type]['icon']} {s.station_id}: {s.name}"
+                for s in st.session_state.stations
+            }
+            default_sidx = (
+                st_ids.index(st.session_state.selected_station_id)
+                if st.session_state.selected_station_id in st_ids
+                else 0
+            )
+            sel_sid = st.selectbox(
+                "Select Station to Edit",
+                st_ids,
+                index=default_sidx,
+                format_func=lambda sid, m=st_labels: m.get(sid, str(sid)),
+            )
+            st.session_state.selected_station_id = sel_sid
+            st_obj = next(s for s in st.session_state.stations if s.station_id == sel_sid)
+
+            st_name = st.text_input("Station Name", value=st_obj.name, key=f"st_name_{sel_sid}")
+            new_caps, new_base, new_km = {}, {}, {}
+            for rtype in config.STATION_TYPE_CONFIG[st_obj.station_type]["resources"]:
+                st.markdown(f"**{config.RESOURCE_ICONS[rtype]} {rtype}**")
+                sc1, sc2, sc3 = st.columns(3)
+                new_caps[rtype] = int(
+                    sc1.number_input("Cap", 0, 20, int(st_obj.capacities.get(rtype, 0)), 1, key=f"cap_{sel_sid}_{rtype}")
+                )
+                new_base[rtype] = float(
+                    sc2.number_input("Base", 0.0, 10000.0, float(st_obj.base_cost.get(rtype, 400.0)), 50.0, key=f"base_{sel_sid}_{rtype}")
+                )
+                new_km[rtype] = float(
+                    sc3.number_input("/km", 0.0, 2000.0, float(st_obj.cost_per_km.get(rtype, 150.0)), 25.0, key=f"km_{sel_sid}_{rtype}")
+                )
+
+            sb1, sb2, sb3 = st.columns(3)
+            if sb1.button("💾 Save", key=f"save_st_{sel_sid}", use_container_width=True):
+                st_obj.name = st_name
+                st_obj.capacities = new_caps
+                st_obj.base_cost = new_base
+                st_obj.cost_per_km = new_km
+                invalidate_results(f"Updated station {sel_sid}. Results invalidated.")
+                st.rerun()
+            if sb2.button("📍 Move", key=f"move_st_{sel_sid}", use_container_width=True):
+                st.session_state.relocating_target = ("station", sel_sid)
+                st.rerun()
+            if sb3.button("🗑️ Del", key=f"del_st_{sel_sid}", use_container_width=True):
+                st.session_state.stations = [s for s in st.session_state.stations if s.station_id != sel_sid]
+                st.session_state.selected_station_id = None
+                invalidate_results(f"Removed station {sel_sid}.")
+                st.rerun()
+
+    with ed_tab_blk:
+        if not st.session_state.blocked_edges:
+            st.caption("No blocked roads. Switch to **Block / Unblock Road** mode and click any road on the map.")
+        else:
+            shown = set()
+            for eid in sorted(st.session_state.blocked_edges):
+                e = graph.edges.get(eid)
+                if e is None:
+                    continue
+                key = (min(e.u, e.v), max(e.u, e.v), e.way_id)
+                if key in shown:
+                    continue
+                shown.add(key)
+                bc1, bc2 = st.columns([3, 1])
+                bc1.write(f"🚫 {e.name} (`{e.length_km*1000:.0f}m`)")
+                if bc2.button("Open", key=f"unblk_{eid}"):
+                    for x in paired_edge_ids(graph, eid):
+                        st.session_state.blocked_edges.discard(x)
+                    invalidate_results(f"Unblocked {e.name}.")
+                    st.rerun()
+            if st.button("Unblock All Roads", use_container_width=True):
+                st.session_state.blocked_edges = set()
+                invalidate_results("All roads unblocked.")
+                st.rerun()
+
+# --------------------------------------------------------------------------- #
+# CSP Inspector & Results Panel (5 Tabs)
+# --------------------------------------------------------------------------- #
+st.divider()
+tab_csp, tab_ac3, tab_trace, tab_alloc, tab_cmp = st.tabs([
+    "📐 1. CSP Formulation",
+    "✂️ 2. AC-3 & Preprocessing",
+    "🔍 3. Execution Trace",
+    "📋 4. Allocation Results",
+    "📊 5. Algorithm Comparison",
+])
+
+# --- Tab 1: CSP Formulation ---
+with tab_csp:
+    if st.session_state.csp_problem is None:
+        st.info("Run **AC-3 Preprocessing** or any solver to inspect the formal CSP variables, domains, and constraints.")
+    else:
+        csp = st.session_state.csp_problem
+        prep = st.session_state.prep_result
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("CSP Variables (|X|)", len(csp.variables))
+        m2.metric("Simultaneous Emergencies", len(csp.emergencies))
+        m3.metric("Base Stations", len(csp.stations))
+        m4.metric("Binary Constraint Arcs", sum(len(nb) for nb in csp.binary_neighbors.values()))
+
+        st.markdown(
+            "**Hard Constraints Enforced (C1–C6):** "
+            "C1 Resource Compatibility · C2 Reachability (unblocked Dijkstra) · "
+            "C3 Response Time ≤ Deadline · C4 Global Shared Station Capacity · "
+            "C5 Cumulative Emergency Budget · C6 Complete Satisfaction. "
+            "*(Nearest-source order is a value-ordering heuristic, not a hard constraint.)*"
+        )
+
         rows = []
-        for name, r in results.items():
+        for v in csp.variables:
+            orig_d = prep.original_domains.get(v.var_id, []) if prep else [dv.station_id for dv in csp.domains[v.var_id]]
+            final_d = prep.final_domains.get(v.var_id, []) if prep else orig_d
             rows.append({
-                "algorithm": name,
-                "status": r.status.value,
-                "distance_km": round(r.distance_km, 3) if r.found else None,
-                "weighted_cost": round(r.weighted_cost, 3) if r.found else None,
-                "hops": r.hops if r.found else None,
-                "nodes_expanded": r.nodes_expanded,
-                "unique_expanded": r.unique_states_expanded,
-                "nodes_generated": r.nodes_generated,
-                "peak_frontier": r.peak_frontier,
-                "time_ms": round(r.time_ms, 3),
-                "cost_ratio_vs_UCS": (round(r.weighted_cost / ucs_cost, 3)
-                                      if (r.found and ucs_cost) else None),
-                "limit_hit": r.extra.get("limit", r.extra.get("reason", "")),
+                "Variable": v.var_id,
+                "Emergency": f"{v.emergency_name} ({v.emergency_id})",
+                "Resource": v.resource_type,
+                "Deadline (min)": v.max_time_min,
+                "Emg Budget": v.emergency_budget,
+                "Initial Domain (Nearest-First)": ", ".join(orig_d) or "∅",
+                "Post-AC-3 Domain": ", ".join(final_d) or "∅",
             })
-        df = pd.DataFrame(rows)
-        st.dataframe(df, width="stretch", hide_index=True)
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        csv = df.to_csv(index=False).encode("utf-8")
-        st.download_button("⬇ Download comparison CSV", csv,
-                           file_name="comparison.csv", mime="text/csv")
+# --- Tab 2: AC-3 & Preprocessing ---
+with tab_ac3:
+    if st.session_state.prep_result is None:
+        st.info("Click **Run AC-3 Preprocessing** in the sidebar to see Unary Filtering, Binary AC-3, and Global Feasibility checks.")
+    else:
+        p = st.session_state.prep_result
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Arcs Processed", p.arcs_processed)
+        k2.metric("REVISE Calls", p.revise_calls)
+        k3.metric("Values Removed", f"{p.values_removed} / {p.original_value_count}")
+        k4.metric("Domain Reduction", f"{p.reduction_pct:.1f}%")
+        k5.metric("Preprocessing Time", f"{p.elapsed_ms:.3f} ms")
 
-        st.subheader("Charts")
-        st.caption("Use the camera icon on each chart to save it as PNG.")
-        cc = st.columns(2)
-        with cc[0]:
-            st.plotly_chart(viz.comparison_bar(results, "weighted_cost",
-                            "Weighted path cost"), width="stretch")
-            st.plotly_chart(viz.comparison_bar(results, "nodes_expanded",
-                            "Nodes expanded"), width="stretch")
-        with cc[1]:
-            st.plotly_chart(viz.comparison_bar(results, "time_ms",
-                            "Search runtime (ms)"), width="stretch")
-            st.plotly_chart(viz.comparison_bar(results, "distance_km",
-                            "Physical path length (km)"), width="stretch")
-
-        a = results.get("A*")
-        if ucs and a and ucs.found and a.found:
-            agree = abs(ucs.weighted_cost - a.weighted_cost) < 1e-6
-            st.success(f"UCS and A* optimal-cost agreement: {agree} "
-                       f"(UCS={ucs.weighted_cost:.4f}, A*={a.weighted_cost:.4f})")
-
-
-# =========================================================================== #
-# TAB: EDIT ROADS
-# =========================================================================== #
-with tab_edit:
-    st.subheader("Change a road and compare the new route")
-    st.caption("Choose one or several parameters. Apply recalculates the algorithms you ran. "
-               "A*/UCS change route only when another route is cheaper. BFS/DFS/IDS react "
-               "to closures, not traffic or safety costs. Incident labels alone do not change cost.")
-    st.checkbox("Show previous routes on Map (grey dashed); edited roads are magenta",
-                value=True, key="show_previous_route")
-
-    comparison = st.session_state.get("replan_comparison")
-    if comparison:
-        st.markdown("### 📊 Re-routing Impact & Map Comparison")
-        comp_algos = [row["algorithm"] for row in comparison if row.get("before_status") == "found"]
-        if comp_algos:
-            sel_options = ["All algorithms", *comp_algos] if len(comp_algos) > 1 else comp_algos
-            sel_algo = st.selectbox("Inspect Before/After detour on map", sel_options, key="comp_algo_select")
-            row = next((r for r in comparison if r["algorithm"] == sel_algo), None)
-            if row:
-                m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Path Result", "🔄 Detour Taken" if row["path_changed"] else "✅ Route Unchanged")
-                m2.metric("Distance", f"{row['after_km']:.2f} km" if row['after_km'] else "Blocked",
-                          delta=f"{(row['after_km'] - row['before_km']):+.2f} km" if row['after_km'] and row['before_km'] else None)
-                m3.metric("Old Cost", f"{row['previous_cost']:.2f}" if row['previous_cost'] is not None else "N/A")
-                m4.metric("New Cost", f"{row['new_path_cost']:.2f}" if row['new_path_cost'] is not None else "∞ (Blocked)",
-                          delta=f"{(row['new_path_cost'] - row['previous_cost']):+.2f}" if row['new_path_cost'] and row['previous_cost'] else None,
-                          delta_color="inverse")
-            elif sel_algo == "All algorithms":
-                detours = sum(1 for r in comparison if r.get("path_changed"))
-                st.info(f"Showing all algorithms together on the map: **{detours}** algorithm(s) took an alternative detour around the blockage.")
-
-            # Dedicated visual comparison map right here in Edit roads
-            import folium
-            comp_map = viz.base_map(graph, offline=offline, zoom=13 if network == REGION else 12)
-            cfg_trip = folium.FeatureGroup(name="comp_trip")
-
-            if sel_algo == "All algorithms":
-                # Draw all old routes in grey dashed
-                for old_name, old_res in st.session_state.previous_routes.items():
-                    if old_res and old_res.found:
-                        coords = [coord for edge in old_res.edge_path for coord in edge.geometry]
-                        folium.PolyLine(coords, color="#64748b", weight=5, opacity=0.6,
-                                        dash_array="8 6", tooltip=f"⏮️ {old_name} Before Edit").add_to(cfg_trip)
-                # Draw all new routes in distinct algorithm colors
-                for name, new_res in st.session_state.results.items():
-                    if new_res and new_res.found:
-                        coords = [coord for edge in new_res.edge_path for coord in edge.geometry]
-                        folium.PolyLine(coords, color=viz.ROUTE_COLORS.get(name, "#2563eb"), weight=6, opacity=0.85,
-                                        tooltip=f"⏭️ {name} New Detour Route").add_to(cfg_trip)
-            else:
-                # 1. Old route before edit in grey dashed
-                old_res = st.session_state.previous_routes.get(sel_algo)
-                if old_res and old_res.found:
-                    coords = [coord for edge in old_res.edge_path for coord in edge.geometry]
-                    folium.PolyLine(coords, color="#64748b", weight=6, opacity=0.75,
-                                    dash_array="8 6", tooltip=f"⏮️ {sel_algo} Original Route (Before Edit)").add_to(cfg_trip)
-
-                # 2. New route after edit in bright blue
-                new_res = st.session_state.results.get(sel_algo)
-                if new_res and new_res.found:
-                    coords = [coord for edge in new_res.edge_path for coord in edge.geometry]
-                    folium.PolyLine(coords, color="#2563eb", weight=6, opacity=0.9,
-                                    tooltip=f"⏭️ {sel_algo} New Detour Route (After Edit)").add_to(cfg_trip)
-
-            # 3. Highlight the blocked road in bold hazard barrier style with ⛔ marker
-            edited_ids = {eid for edit in st.session_state.local_edits for eid in edit["eids"]}
-            for eid in edited_ids:
-                if eid in graph.edges:
-                    edge = graph.edges[eid]
-                    attr = sc.get(eid)
-                    geom = edge.geometry
-                    mid_pt = geom[len(geom) // 2]
-                    if attr.closed:
-                        folium.PolyLine(geom, color="#000000", weight=11, opacity=0.9).add_to(cfg_trip)
-                        folium.PolyLine(geom, color="#ef4444", weight=6, opacity=1.0, dash_array="6 6").add_to(cfg_trip)
-                        folium.Marker(mid_pt, icon=folium.Icon(color="red", icon="ban", prefix="fa"),
-                                      tooltip=f"⛔ ROAD BLOCKED: {edge.name}").add_to(cfg_trip)
-                    else:
-                        folium.PolyLine(geom, color="#ea580c", weight=8, opacity=0.9).add_to(cfg_trip)
-                        folium.Marker(mid_pt, icon=folium.Icon(color="orange", icon="warning", prefix="fa"),
-                                      tooltip=f"⚠️ Edited Road: {edge.name}").add_to(cfg_trip)
-
-            if st.session_state.start is not None:
-                folium.Marker(graph.coord(st.session_state.start),
-                              icon=folium.Icon(color="green", icon="play")).add_to(cfg_trip)
-            if st.session_state.goal is not None:
-                folium.Marker(graph.coord(st.session_state.goal),
-                              icon=folium.Icon(color="red", icon="flag")).add_to(cfg_trip)
-
-            cfg_trip.add_to(comp_map)
-            show_html(comp_map.get_root().render(), 380)
-            st.caption("Map Legend: ⚪ Grey Dashed = Original Route (Before) | 🔵 Blue Solid = New Rerouted Path (After) | ⛔ Red = Blockage")
-
-        st.markdown("**Complete Multi-Algorithm Impact Table**")
-        st.dataframe(pd.DataFrame(comparison), width="stretch", hide_index=True)
-        st.caption("Compare old_path_at_new_cost with new_path_cost: both use the new "
-                   "road values. An infinite old-path cost means that route is now blocked. "
-                   "If the path is unchanged, the edit may still have changed its cost.")
-
-    current = st.session_state.results
-    reference = st.session_state.get("edit_reference")
-    trip_sig = (osm_file, network, st.session_state.start, st.session_state.goal)
-    if reference and reference.get("trip") != trip_sig:
-        reference = None
-        st.session_state.edit_reference = None
-    available = [name for name in ALGORITHMS if name in current and current[name].found]
-    if reference and reference.get("algorithm") not in available:
-        available.append(reference["algorithm"])
-    edit_algorithm = reference.get("algorithm") if reference else st.session_state.get("edit_algorithm", "A*")
-    candidate_edges = []
-    if available:
-        if st.session_state.get("edit_algorithm") not in available:
-            st.session_state.edit_algorithm = "A*" if "A*" in available else available[0]
-        edit_algorithm = st.selectbox("Edit the path of algorithm", available,
-                                      key="edit_algorithm")
-        latest = current.get(edit_algorithm)
-        if reference is None or reference.get("algorithm") != edit_algorithm:
-            if latest and latest.found:
-                reference = {"trip": trip_sig, "algorithm": edit_algorithm,
-                             "eids": [e.eid for e in latest.edge_path]}
-                st.session_state.edit_reference = reference
-        if st.button("Use this algorithm's latest path for editing",
-                     disabled=not (latest and latest.found)):
-            st.session_state.edit_reference = {
-                "trip": trip_sig, "algorithm": edit_algorithm,
-                "eids": [e.eid for e in latest.edge_path]}
-            st.rerun()
-        if reference:
-            candidate_edges = [graph.edges[eid] for eid in reference.get("eids", []) if eid in graph.edges]
-        st.caption("The selected path stays available after rerouting, so you can change "
-                   "or restore the same road. Use the button above to select the latest path.")
-    elif reference:
-        candidate_edges = [graph.edges[eid] for eid in reference.get("eids", []) if eid in graph.edges]
-
-    source = st.radio("Pick edge from", ["Part of current route", "Current route",
-                                         "Search by road name"], horizontal=True)
-    part = []
-    label = ""
-    if source == "Part of current route" and candidate_edges:
-        marks, distance = [], 0.0
-        for i, edge in enumerate(candidate_edges):
-            marks.append(f"{i + 1}. {edge.name} @ {distance:.2f} km")
-            distance += edge.length_km
-        route_key = "route_range_" + "_".join(str(e.eid) for e in candidate_edges)
-        if len(marks) == 1:
-            st.write(marks[0])
-            part = candidate_edges
-            lo = hi = 0
+        if p.infeasible:
+            st.error(f"**Infeasibility Detected During Preprocessing:** {p.infeasible_reason}")
         else:
-            mid = len(marks) // 2
-            default_range = (marks[mid], marks[mid])
-            st.caption("💡 **Tip:** By default, 1 road segment in the middle is selected so search algorithms can find a detour around it. Drag the handles to expand the range.")
-            low, high = st.select_slider("Part of the route to change (start to destination)",
-                                        options=marks, value=default_range, key=route_key)
-            lo, hi = marks.index(low), marks.index(high)
-            part = candidate_edges[lo:hi + 1]
-        label = f"{edit_algorithm}: segments {lo + 1} to {hi + 1}"
-    elif source == "Current route" and candidate_edges:
-        options = {f"{i + 1}. {e.name} [{e.u} to {e.v}] (eid {e.eid})": e
-                   for i, e in enumerate(candidate_edges)}
-        selected = st.selectbox("Route edge", list(options))
-        part = [options[selected]]
-        label = selected
-    elif source == "Search by road name":
-        query = st.text_input("Road name contains", "")
-        matches = [e for e in graph.edges.values()
-                   if query and query.casefold() in e.name.casefold()][:200]
-        if matches:
-            options = {f"{e.name} [{e.u} to {e.v}] (eid {e.eid})": e for e in matches}
-            selected = st.selectbox("Matching edge", list(options))
-            part, label = [options[selected]], selected
-        elif query:
-            st.info("No matching named roads.")
+            st.success("All domains non-empty after Unary Filtering, Binary AC-3, and Global Lower-Bound checks.")
+
+        for w in p.global_warnings:
+            st.warning(w)
+
+        st.subheader("Domain Comparison (Original → After Unary → After AC-3)")
+        dom_rows = []
+        for vid in p.original_domains:
+            dom_rows.append({
+                "Variable": vid,
+                "Original Domain": ", ".join(p.original_domains[vid]) or "∅",
+                "After Unary Filter": ", ".join(p.after_unary_domains[vid]) or "∅",
+                "After AC-3": ", ".join(p.final_domains[vid]) or "∅",
+            })
+        st.dataframe(pd.DataFrame(dom_rows), use_container_width=True, hide_index=True)
+
+        st.subheader("Removed Domain Values & Exact Reasons")
+        if p.pruned_entries:
+            prune_rows = [
+                {
+                    "Stage": pe.stage,
+                    "Variable": pe.var_id,
+                    "Removed Station": f"{pe.station_name} ({pe.station_id})",
+                    "Reason": pe.reason,
+                }
+                for pe in p.pruned_entries
+            ]
+            st.dataframe(pd.DataFrame(prune_rows), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No domain values needed to be pruned in this scenario.")
+
+# --- Tab 3: Execution Trace ---
+with tab_trace:
+    if not st.session_state.solver_results:
+        st.info("Run any CSP solver to inspect its real execution trace.")
     else:
-        st.info("Run any algorithm that finds a route first, or search by road name.")
+        t_solver = st.selectbox("Select Solver Trace", list(st.session_state.solver_results.keys()), key="trace_sel")
+        tres = st.session_state.solver_results[t_solver]
+        st.caption(f"Showing {len(tres.trace)} recorded events for **{t_solver}** ({tres.status.value}).")
+        if tres.trace:
+            st.dataframe(pd.DataFrame(tres.trace), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No trace events recorded (e.g., immediate empty domain).")
 
-    if part:
-        both = st.checkbox("Apply to both directions of the same road", value=True,
-                           key="edit_both_directions")
-        targets = with_reverse(graph, part) if both else part
-        ids = [e.eid for e in targets]
-        scope = "_".join(map(str, sorted(ids)))
-        # Changing selected roads/revision resets values instead of carrying old slider values.
-        widget_scope = scope + "_" + str(st.session_state.scenario_rev)
-        st.write(f"**Selected:** {len(part)} segment(s), "
-                 f"{sum(e.length_km for e in part):.3f} km; "
-                 f"{len(targets)} directed edge(s) will be updated.")
-        st.dataframe(pd.DataFrame([{
-            "edge": e.eid, "road": e.name, "direction": f"{e.u} to {e.v}",
-            "traffic": sc.get(e.eid).traffic, "condition": sc.get(e.eid).condition,
-            "safety_day": sc.get(e.eid).safety_day,
-            "safety_night": sc.get(e.eid).safety_night,
-            "closed": sc.get(e.eid).closed, "incident": sc.get(e.eid).incident,
-        } for e in targets]), width="stretch", hide_index=True)
-
-        st.markdown("**Apply individual parameters or several together**")
-        fields = st.multiselect("Parameters to change", list(PARAMETERS),
-                                 format_func=PARAMETERS.get, default=["traffic"],
-                                 key="parameter_fields_" + scope)
-        values = {}
-        for field in fields:
-            key = "road_value_" + field + "_" + widget_scope
-            if field == "closed":
-                values[field] = st.checkbox("Close selected road",
-                    value=all(sc.get(e.eid).closed for e in targets), key=key)
-            elif field == "incident":
-                values[field] = st.selectbox("Incident label (visual only)",
-                                             ["", "flood", "construction", "accident", "other"], key=key)
-            else:
-                upper = 5.0 if field in {"traffic", "condition"} else 4.0
-                average = sum(getattr(sc.get(e.eid), field) for e in targets) / len(targets)
-                values[field] = st.slider(PARAMETERS[field], 1.0, upper,
-                                          round(average, 1), 0.1, key=key)
-        st.caption("Only the selected parameters change; every other value on each road "
-                   "stays as it is. Night safety affects cost only when Night-time is on, "
-                   "and a parameter with zero weight cannot change the route cost.")
-        if st.button("Apply parameters and replan", type="primary", disabled=not fields):
-            edit = {"kind": "values", "label": label, "eids": ids, "values": values}
-            commit_road_edits(replace_edit(st.session_state.local_edits, edit),
-                              "Selected parameters applied.")
-
-        st.markdown("**Or combine road conditions**")
-        previous = next((ed for ed in reversed(st.session_state.local_edits)
-                         if ed["kind"] == "conditions" and set(ed["eids"]) == set(ids)), None)
-        effects = st.multiselect("Conditions on this part", list(LOCAL_EFFECTS),
-                                 format_func=LOCAL_EFFECTS.get,
-                                 default=previous["effects"] if previous else [],
-                                 key="effects_" + widget_scope)
-        st.caption("Conditions use this scenario's original values plus the selected effects. "
-                   "Untick a condition and apply to remove it. An empty selection removes "
-                   "this condition edit. Rain/flood/accident presets change the relevant values; "
-                   "deep flood, construction and road closed block the selected road.")
-        if st.button("Apply conditions and replan"):
-            edit = {"kind": "conditions", "label": label, "eids": ids,
-                    "effects": list(effects)}
-            commit_road_edits(replace_edit(st.session_state.local_edits, edit),
-                              "Road conditions updated.")
-
-    edits = st.session_state.local_edits
-    if edits:
-        st.markdown("**Your road edits: remove any edit to restore its values**")
-        for index, edit in enumerate(edits):
-            left, right = st.columns([4, 1])
-            detail = (", ".join(LOCAL_EFFECTS[e] for e in edit["effects"])
-                      if edit["kind"] == "conditions" else
-                      ", ".join(f"{PARAMETERS[k]} = {v}" for k, v in edit["values"].items()))
-            left.write(f"{index + 1}. {edit['label']}: {detail}")
-            if right.button("Remove", key=f"rm_edit_{index}"):
-                commit_road_edits(edits[:index] + edits[index + 1:], "Road edit removed.")
-
-    st.divider()
-    st.subheader("Incident: replan from current position (demo)")
-    # The vehicle belongs to the latest successful route, not the saved edit reference.
-    latest_path = next((current[n].edge_path for n in ("A*", "UCS", "GBFS", "BFS", "DFS", "IDS")
-                        if n in current and current[n].found), [])
-    if latest_path:
-        half = len(latest_path) // 2
-        prob_now = build_problem()
-        mid = next((latest_path[i] for i in sorted(range(len(latest_path)), key=lambda i: abs(i - half))
-                    if len({e.v for e in prob_now.successors(latest_path[i].u)}) >= 2),
-                   latest_path[half])
-        st.write(f"Vehicle at junction {mid.u}; the road ahead ({mid.name}) closes.")
-        if st.button("Block the road ahead and replan from here"):
-            st.session_state.start = mid.u
-            st.session_state.start_label = ""
-            st.session_state.clear_picks = ["pick_start"]
-            st.session_state.edit_reference = None
-            # The origin changed; a before/after comparison of different trips is invalid.
-            st.session_state.results = {}
-            edit = {"kind": "values", "label": f"Road ahead: {mid.name}",
-                    "eids": [mid.eid], "values": {"closed": True}}
-            commit_road_edits(replace_edit(edits, edit), "Road ahead closed; replanned from the vehicle.")
+# --- Tab 4: Allocation Results ---
+with tab_alloc:
+    if not st.session_state.solver_results:
+        st.info("Run a solver to view allocated stations, routes, travel times, dispatch costs, and validator status.")
     else:
-        st.info("Run an algorithm that finds a route to show the incident demo.")
-    st.write("Scenario snapshot stats:")
-    st.json(scenario_stats(graph, sc))
+        sol_keys = list(st.session_state.solver_results.keys())
+        cur_idx = sol_keys.index(st.session_state.active_solver_view) if st.session_state.active_solver_view in sol_keys else 0
+        chosen_sol = st.selectbox("Display Solver Solution on Map & Table", sol_keys, index=cur_idx)
+        if chosen_sol != st.session_state.active_solver_view:
+            st.session_state.active_solver_view = chosen_sol
+            st.rerun()
 
+        res = st.session_state.solver_results[chosen_sol]
+        if res.status == SolverStatus.SOLVED and res.validation and res.validation.valid:
+            st.success(f"✅ **{res.status.value}** — Independently Verified by Solution Validator ({res.elapsed_ms:.3f} ms)")
+            v = res.validation
+            a1, a2, a3, a4 = st.columns(4)
+            a1.metric("Allocated Units", len(res.allocations))
+            a2.metric("Total Dispatch Cost", f"{v.total_cost:,.0f}")
+            a3.metric("Avg Response Time", f"{v.avg_response_time:.2f} min")
+            a4.metric("Max Response Time", f"{v.max_response_time:.2f} min")
 
-# =========================================================================== #
-# TAB: ABOUT / VALIDATION
-# =========================================================================== #
-with tab_about:
-    st.subheader("Cost function")
-    st.code(explain_example(cfg.weights), language="text")
-    st.subheader("Heuristic validation (on the active graph)")
-    if st.session_state.goal is None:
-        st.info("Select a destination to validate the heuristic toward it.")
-    elif st.button("Check heuristic admissibility & consistency"):
-        with st.spinner("Checking every edge …"):
-            rep = verify_heuristic(graph, st.session_state.goal)
-        st.code(rep.summary(), language="text")
-    st.subheader("Graph provenance & stats")
-    st.json({k: v for k, v in graph.meta.items()
-             if k not in ("named_points", "alt_names")})
-    st.caption("Source: local OSM XML pulled from OpenStreetMap via the Overpass API.")
+            alloc_df = pd.DataFrame([
+                {
+                    "Variable": r.var_id,
+                    "Emergency": f"{r.emergency_name} ({r.emergency_id})",
+                    "Resource": f"{config.RESOURCE_ICONS.get(r.resource_type, '')} {r.resource_type}",
+                    "Assigned Station": f"{r.station_name} ({r.station_id})",
+                    "Distance (km)": f"{r.distance_km:.2f}",
+                    "Travel Time (min)": f"{r.travel_time_min:.2f}",
+                    "Dispatch Cost": f"{r.dispatch_cost:,.0f}",
+                    "Status": "✅ Valid",
+                }
+                for r in res.allocations
+            ])
+            st.dataframe(alloc_df, use_container_width=True, hide_index=True)
+
+            st.subheader("Remaining Station Capacities")
+            cap_rows = []
+            for st_obj in st.session_state.stations:
+                for rtype, tot in st_obj.capacities.items():
+                    rem = v.remaining_capacities.get(st_obj.station_id, {}).get(rtype, tot)
+                    cap_rows.append({
+                        "Station": f"{st_obj.name} ({st_obj.station_id})",
+                        "Resource": rtype,
+                        "Allocated": tot - rem,
+                        "Remaining": rem,
+                        "Total Capacity": tot,
+                    })
+            st.dataframe(pd.DataFrame(cap_rows), use_container_width=True, hide_index=True)
+        else:
+            st.error(f"❌ **{res.status.value}** — {res.diagnostic}")
+            if res.validation and res.validation.errors:
+                for err in res.validation.errors:
+                    st.warning(err)
+
+# --- Tab 5: Algorithm Comparison ---
+with tab_cmp:
+    if not st.session_state.solver_results:
+        st.info("Click **▶ Run All & Compare** in the sidebar to benchmark Backtracking, CBJ, and Min-Conflicts fairly on identical snapshots.")
+    else:
+        if st.session_state.prep_result:
+            st.caption(
+                f"Shared Preprocessing (Unary + AC-3): **{st.session_state.prep_result.elapsed_ms:.3f} ms** "
+                f"(excluded from solver execution times below; each solver ran on an isolated deep copy)."
+            )
+        cmp_rows = []
+        for name, r in st.session_state.solver_results.items():
+            solved = r.status == SolverStatus.SOLVED and r.validation and r.validation.valid
+            cmp_rows.append({
+                "Algorithm": name,
+                "Status": r.status.value,
+                "Solver Time (ms)": f"{r.elapsed_ms:.3f}",
+                "Constraint Checks": f"{r.constraint_checks:,}",
+                "Search Nodes": f"{r.search_nodes:,}" if r.search_nodes is not None else "N/A",
+                "Backtracks": f"{r.backtracks:,}" if r.backtracks is not None else "N/A",
+                "Backjumps": f"{r.backjumps:,}" if r.backjumps is not None else "N/A",
+                "LS Iterations": f"{r.iterations:,}" if r.iterations is not None else "N/A",
+                "LS Restarts": f"{r.restarts:,}" if r.restarts is not None else "N/A",
+                "Total Cost": f"{r.validation.total_cost:,.0f}" if solved else "N/A",
+                "Avg Time (min)": f"{r.validation.avg_response_time:.2f}" if solved else "N/A",
+                "Max Time (min)": f"{r.validation.max_response_time:.2f}" if solved else "N/A",
+            })
+        st.dataframe(pd.DataFrame(cmp_rows), use_container_width=True, hide_index=True)
+
+        if len(st.session_state.solver_results) >= 2:
+            fig_t, fig_c = viz.build_comparison_charts(st.session_state.solver_results)
+            ch1, ch2 = st.columns(2)
+            ch1.plotly_chart(fig_t, use_container_width=True)
+            ch2.plotly_chart(fig_c, use_container_width=True)
