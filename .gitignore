@@ -1,10 +1,6 @@
-__pycache__/
-*.pyc
-.pytest_cache/
-.cache/
-.venv/
-.streamlit/secrets.toml
+node_modules/
+dist/
+.vercel/
 .env
 .env.*
-.claude-code-history/
-.codex-history/
+*.log
